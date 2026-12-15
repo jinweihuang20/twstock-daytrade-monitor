@@ -1,0 +1,22 @@
+{
+  "name": "twstock-daytrade-monitor",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -p tsconfig.json --noEmit && vite build",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p worker/tsconfig.json --noEmit",
+    "test": "tsx tests/logic.test.ts",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "lightweight-charts": "~4.2.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251215.0",
+    "tsx": "^4.20.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.6"
+  }
+}
