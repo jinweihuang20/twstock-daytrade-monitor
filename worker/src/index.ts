@@ -6,7 +6,10 @@ export interface Env {
 
 const MAX_BODY = 64 * 1024;
 const MAX_ATTEMPTS = 3;
-const SYMBOL = /^(tse|otc)_[a-z0-9]+\.tw$/;
+const MAX_SYMBOLS = 20;
+const MAX_EX_CH = 800;
+/** Listed/OTC codes are 4–6 alphanumeric. t00 and o00 are the index channels. */
+const SYMBOL = /^(tse|otc)_([a-z0-9]{4,6}|t00|o00)\.tw$/;
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -14,15 +17,15 @@ export function parseExCh(
   raw: string | null,
 ): { ok: true; exCh: string; symbols: string[] } | { ok: false; message: string } {
   if (!raw || !raw.trim()) return { ok: false, message: '缺少 ex_ch' };
-  if (raw.length > 500) return { ok: false, message: 'ex_ch 過長' };
+  if (raw.length > MAX_EX_CH) return { ok: false, message: 'ex_ch 過長' };
   const parts = raw
     .split('|')
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
   if (!parts.length) return { ok: false, message: '缺少 ex_ch' };
-  if (parts.length > 12) return { ok: false, message: '代碼過多' };
+  if (parts.length > MAX_SYMBOLS) return { ok: false, message: '一次最多 20 個代號' };
   for (const part of parts) {
-    if (!SYMBOL.test(part)) return { ok: false, message: '僅接受 tse_ 或 otc_ 代碼' };
+    if (!SYMBOL.test(part)) return { ok: false, message: '僅接受 tse_ 或 otc_ 的 4 到 6 碼代號' };
   }
   const symbols = [...new Set(parts)];
   return { ok: true, symbols, exCh: symbols.join('|') };

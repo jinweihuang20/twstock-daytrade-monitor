@@ -3,10 +3,13 @@ export interface BookLevel {
   vol: number;
 }
 
+export type Market = 'tse' | 'otc';
+
 export interface Quote {
   key: string;
   code: string;
   name: string;
+  market: Market | null;
   price: number | null;
   synthetic: boolean;
   prev: number | null;
@@ -97,6 +100,7 @@ export type Dir = 'up' | 'down' | 'flat' | 'none';
 export interface MisItem {
   c?: string;
   n?: string;
+  ex?: string;
   ch?: string;
   z?: string;
   y?: string;

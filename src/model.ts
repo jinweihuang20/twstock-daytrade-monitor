@@ -9,7 +9,7 @@ import {
   sideLabel,
 } from './format';
 import { taipeiClockToUnix } from './market';
-import { DEFAULT_CODES } from './quote';
+import { normalizeCode } from './quote';
 import type {
   AlertItem,
   ClosedTrade,
@@ -22,7 +22,7 @@ import type {
 } from './types';
 
 const NAMES: Record<string, string> = { '3037': '欣興', '2327': '國巨' };
-const SKIP = new Set(['TAIEX', 'OTC', 't00', 'o00']);
+const SKIP = new Set(['TAIEX', 'OTC', 'T00', 'O00']);
 
 export interface CardModel {
   code: string;
@@ -45,6 +45,18 @@ export interface CardModel {
   askTotal: number | null;
   advice: string | null;
   action: string | null;
+  tracked: boolean;
+  inWatch: boolean;
+  canUp: boolean;
+  canDown: boolean;
+}
+
+export interface CardSlot {
+  code: string;
+  tracked: boolean;
+  inWatch: boolean;
+  canUp: boolean;
+  canDown: boolean;
 }
 
 export interface PositionView {
@@ -108,13 +120,50 @@ function firstNum(...vals: Array<number | null | undefined>): number | null {
   return null;
 }
 
-export function stockCodes(status: StatusPayload | null): string[] {
-  const codes = [...DEFAULT_CODES] as string[];
-  for (const code of Object.keys(status?.stocks ?? {})) {
-    if (SKIP.has(code)) continue;
-    if (!codes.includes(code)) codes.push(code);
+function cleanCode(raw: string): string | null {
+  const code = normalizeCode(raw) ?? raw.trim().toUpperCase();
+  if (!code || SKIP.has(code)) return null;
+  return code;
+}
+
+/** Watchlist order first. Status stocks and positions missing from the list stay visible. */
+export function listCards(watchlist: readonly string[], status: StatusPayload | null): CardSlot[] {
+  const out: CardSlot[] = [];
+  const seen = new Set<string>();
+  const watched: string[] = [];
+  for (const raw of watchlist) {
+    const code = cleanCode(raw);
+    if (!code || seen.has(code)) continue;
+    seen.add(code);
+    watched.push(code);
   }
-  return codes;
+  watched.forEach((code, index) => {
+    out.push({
+      code,
+      tracked: false,
+      inWatch: true,
+      canUp: index > 0,
+      canDown: index < watched.length - 1,
+    });
+  });
+  if (!status) return out;
+  const extras: string[] = [];
+  const addExtra = (raw: string) => {
+    const code = cleanCode(raw);
+    if (!code || seen.has(code)) return;
+    seen.add(code);
+    extras.push(code);
+  };
+  for (const raw of Object.keys(status.stocks ?? {})) addExtra(raw);
+  for (const pos of status.positions ?? []) addExtra(String(pos.code || ''));
+  for (const code of extras) {
+    out.push({ code, tracked: true, inWatch: false, canUp: false, canDown: false });
+  }
+  return out;
+}
+
+export function codesForQuotes(watchlist: readonly string[], status: StatusPayload | null): string[] {
+  return listCards(watchlist, status).map((slot) => slot.code);
 }
 
 export function buildCard(
@@ -122,6 +171,8 @@ export function buildCard(
   quote: Quote | undefined,
   stock: StockStatus | undefined,
   showPrivate: boolean,
+  slot: Pick<CardSlot, 'tracked' | 'inWatch' | 'canUp' | 'canDown'>,
+  names: Record<string, string> = {},
 ): CardModel {
   const usedQuote = quote?.price != null;
   const price = firstNum(quote?.price, stock?.price);
@@ -132,7 +183,7 @@ export function buildCard(
   const askVol = quote ? sumVol(quote.asks) : 0;
   return {
     code,
-    name: quote?.name || stock?.name || NAMES[code] || code,
+    name: quote?.name || stock?.name || names[code] || NAMES[code] || code,
     price,
     synthetic: usedQuote ? Boolean(quote?.synthetic) : false,
     prev,
@@ -151,6 +202,10 @@ export function buildCard(
     askTotal: askVol > 0 ? askVol : (stock?.ask5_total ?? null),
     advice: showPrivate ? stock?.advice?.trim() || null : null,
     action: showPrivate ? stock?.action || null : null,
+    tracked: slot.tracked,
+    inWatch: slot.inWatch,
+    canUp: slot.canUp,
+    canDown: slot.canDown,
   };
 }
 
@@ -158,9 +213,12 @@ export function buildCards(
   quotes: Map<string, Quote>,
   status: StatusPayload | null,
   showPrivate: boolean,
+  watchlist: readonly string[],
+  names: Record<string, string> = {},
 ): CardModel[] {
-  return stockCodes(status).map((code) =>
-    buildCard(code, quotes.get(code), status?.stocks?.[code], showPrivate),
+  const source = showPrivate ? status : null;
+  return listCards(watchlist, source).map((slot) =>
+    buildCard(slot.code, quotes.get(slot.code), source?.stocks?.[slot.code], showPrivate, slot, names),
   );
 }
 

@@ -121,6 +121,35 @@ button:active { transform: translateY(1px); }
   padding: 2px 8px;
 }
 
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.watch {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 0 0 8px;
+}
+.watch input {
+  width: auto;
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  letter-spacing: 0.04em;
+}
+.watch .primary { flex: none; min-width: 76px; }
+.watch-msg { margin: 0 0 10px; color: #ffc1c7; font-size: 13px; }
+.watch-msg.busy { color: var(--muted); }
+.cards-empty { margin: 0 0 12px; }
+
 .banner { margin: 0 0 8px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); font-size: 14px; }
 .banner.info { background: #121a27; color: var(--muted); }
 .banner.warn { background: rgba(255, 176, 32, 0.1); border-color: rgba(255, 176, 32, 0.45); color: #ffd48a; }
@@ -160,7 +189,26 @@ button:active { transform: translateY(1px); }
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.22);
 }
 .card-head, .pos-head, .alert-head, .trade { display: flex; align-items: center; gap: 8px; }
-.card-head { justify-content: space-between; margin-bottom: 8px; }
+.card-head { justify-content: space-between; align-items: flex-start; flex-wrap: wrap; margin-bottom: 8px; }
+.card.is-tracked { border-color: rgba(255, 176, 32, 0.4); }
+.card-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: flex-end; margin-left: auto; }
+.card-tools { display: flex; gap: 4px; }
+.card-tools .tool {
+  min-height: 36px;
+  min-width: 44px;
+  padding: 0 10px;
+  font-size: 13px;
+}
+.card-tools .tool:disabled { opacity: 0.35; cursor: default; }
+.tag-ai {
+  border-radius: 999px;
+  border: 1px solid rgba(255, 176, 32, 0.55);
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 800;
+  padding: 4px 8px;
+  white-space: nowrap;
+}
 .card-id { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .card-name { margin: 0; font-size: 20px; }
 .card-code, .trade-code { font-family: var(--mono); color: var(--dim); font-size: 13px; }
