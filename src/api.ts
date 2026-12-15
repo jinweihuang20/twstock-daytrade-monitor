@@ -1,5 +1,5 @@
-import { parseMis } from './quote';
-import type { Quote, StatusPayload } from './types';
+import { chunkSymbols, parseMis, stampMarket } from './quote';
+import type { Market, Quote, StatusPayload } from './types';
 
 export class StatusHttpError extends Error {
   constructor(
@@ -43,6 +43,53 @@ export async function fetchQuotes(apiBase: string, exCh: string): Promise<Quote[
     throw new Error(message || `報價失敗（${res.status}）`);
   }
   return parseMis(data);
+}
+
+export interface QuoteBoard {
+  quotes: Quote[];
+  partial: boolean;
+}
+
+function marketOfSymbol(symbol: string): Market | null {
+  if (symbol.startsWith('tse_')) return 'tse';
+  if (symbol.startsWith('otc_')) return 'otc';
+  return null;
+}
+
+/**
+ * Fetch quotes in batches of about 20 symbols.
+ * Listed and OTC probes go out separately so a missing `ex` can still be labeled.
+ */
+export async function fetchQuoteBoard(apiBase: string, symbols: string[]): Promise<QuoteBoard> {
+  const unique = [...new Set(symbols.map((symbol) => symbol.trim().toLowerCase()).filter(Boolean))];
+  const sides: Market[] = ['tse', 'otc'];
+  const jobs = sides
+    .map((market) => ({ market, symbols: unique.filter((symbol) => marketOfSymbol(symbol) === market) }))
+    .filter((job) => job.symbols.length > 0);
+  if (!jobs.length) return { quotes: [], partial: false };
+
+  const settled = await Promise.allSettled(
+    jobs.map(async (job) => {
+      const chunks = chunkSymbols(job.symbols);
+      const groups = await Promise.all(chunks.map((chunk) => fetchQuotes(apiBase, chunk.join('|'))));
+      return stampMarket(groups.flat(), job.market);
+    }),
+  );
+  const quotes: Quote[] = [];
+  let partial = false;
+  let firstError: unknown;
+  for (const result of settled) {
+    if (result.status === 'fulfilled') quotes.push(...result.value);
+    else {
+      partial = true;
+      firstError ??= result.reason;
+    }
+  }
+  if (!quotes.length && partial) {
+    const err = firstError instanceof Error ? firstError : new Error('報價連線失敗');
+    throw err;
+  }
+  return { quotes, partial };
 }
 
 export async function fetchStatus(apiBase: string, viewKey: string): Promise<StatusPayload> {

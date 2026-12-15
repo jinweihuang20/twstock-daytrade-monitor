@@ -2,9 +2,19 @@ import assert from 'node:assert/strict';
 import { readConfig, sanitizeApiBase } from '../src/config.ts';
 import { formatPct, formatPrice, formatSigned, isNearStop, isStale } from '../src/format.ts';
 import { getSession, quotePollMs, taipeiAt } from '../src/market.ts';
-import { buildPositions, buildTrades } from '../src/model.ts';
-import { parseLevels, parseMisItem, resolveLast } from '../src/quote.ts';
+import { buildCards, buildPositions, buildTrades, listCards } from '../src/model.ts';
+import {
+  chunkSymbols,
+  parseLevels,
+  parseMisItem,
+  rememberMarkets,
+  resolveLast,
+  selectQuotes,
+  symbolsFor,
+} from '../src/quote.ts';
 import { buildSeries } from '../src/series.ts';
+import { loadTrail, saveTrail } from '../src/trail.ts';
+import { moveCode, saveWatchlist, watchError } from '../src/watchlist.ts';
 import { parseExCh } from '../worker/src/index.ts';
 import type { Quote, StatusPayload } from '../src/types.ts';
 
@@ -66,6 +76,7 @@ check('空單損益與停損距離', () => {
     key: '3037',
     code: '3037',
     name: '欣興',
+    market: 'tse' as const,
     price: 555.5,
     synthetic: false,
     prev: 605,
@@ -151,12 +162,90 @@ check('設定與代碼', () => {
   const near = readConfig({ search: '?mock=1&near=1', hash: '' }, mem(), '');
   assert.equal(near.nearStop, true);
   assert.equal(readConfig({ search: '?near=1', hash: '' }, mem(), '').nearStop, false);
-  const symbols = parseExCh('tse_3037.tw|tse_2327.tw|tse_t00.tw|otc_o00.tw|TSE_2330.TW');
+  const symbols = parseExCh('tse_3037.tw|tse_2327.tw|tse_t00.tw|otc_o00.tw|TSE_2330.TW|otc_00878.tw');
   assert.equal(symbols.ok, true);
-  if (symbols.ok) assert.deepEqual(symbols.symbols, ['tse_3037.tw', 'tse_2327.tw', 'tse_t00.tw', 'otc_o00.tw', 'tse_2330.tw']);
+  if (symbols.ok) {
+    assert.deepEqual(symbols.symbols, [
+      'tse_3037.tw',
+      'tse_2327.tw',
+      'tse_t00.tw',
+      'otc_o00.tw',
+      'tse_2330.tw',
+      'otc_00878.tw',
+    ]);
+  }
   assert.equal(parseExCh('2330').ok, false);
   assert.equal(parseExCh('us_aapl.us').ok, false);
   assert.equal(parseExCh('tse_3037.tw|bad').ok, false);
+  assert.equal(parseExCh('tse_233.tw').ok, false);
+  assert.equal(parseExCh('tse_1234567.tw').ok, false);
+  assert.equal(parseExCh('otc_ab12.tw').ok, true);
+  const twenty = Array.from({ length: 20 }, (_, i) => `tse_${String(1000 + i)}.tw`).join('|');
+  const twentyOne = `${twenty}|tse_2000.tw`;
+  assert.equal(parseExCh(twenty).ok, true);
+  assert.equal(parseExCh(twentyOne).ok, false);
+});
+
+check('觀察清單與市場', () => {
+  const storage = mem();
+  assert.equal(watchError('', ['3037']), '請輸入股票代號。');
+  assert.equal(watchError('12', []), '請輸入 4 到 6 碼英數代號，例如 2330、6488 或 00878。');
+  assert.equal(watchError('2330', ['2330']), '2330 已在觀察清單。');
+  assert.equal(watchError('00878', ['3037']), null);
+  const saved = saveWatchlist(storage, ['3037', '3037', '2330', 'bad']);
+  assert.deepEqual(saved, ['3037', '2330']);
+  assert.deepEqual(moveCode(saved, '2330', -1), ['2330', '3037']);
+  assert.deepEqual(moveCode(['3037'], '3037', -1), ['3037']);
+  const slots = listCards(['3037', '2327'], {
+    stocks: { '6488': { name: '環球晶', action: 'short', advice: '做空' }, '00878': { name: '國泰永續高股息' } },
+    positions: [{ code: '2317', side: 'long', entry: 180 }],
+  });
+  assert.deepEqual(slots.map((slot) => slot.code), ['3037', '2327', '6488', '00878', '2317']);
+  assert.equal(slots[0].inWatch, true);
+  assert.equal(slots[0].canUp, false);
+  assert.equal(slots[2].tracked, true);
+  assert.equal(slots[2].inWatch, false);
+  const listed = {
+    key: '2330',
+    code: '2330',
+    name: '台積電',
+    market: 'tse' as const,
+    price: 1064,
+    synthetic: false,
+    prev: 1080,
+    open: null,
+    high: null,
+    low: null,
+    volume: 10,
+    time: '12:30:00',
+    bids: [],
+    asks: [],
+  } satisfies Quote;
+  const emptyOtc = { ...listed, market: 'otc' as const, name: '', price: null, synthetic: false, volume: null };
+  const picked = selectQuotes([emptyOtc, listed]);
+  assert.equal(picked.length, 1);
+  assert.equal(picked[0].market, 'tse');
+  assert.equal(picked[0].name, '台積電');
+  const cached = rememberMarkets(['2330', '6488'], [listed], {});
+  assert.equal(cached['2330'].market, 'tse');
+  assert.equal(cached['6488'], undefined);
+  const symbols = symbolsFor(['2330', '6488'], { '2330': { market: 'tse', name: '台積電' } });
+  assert.deepEqual(symbols, ['tse_t00.tw', 'otc_o00.tw', 'tse_2330.tw', 'tse_6488.tw', 'otc_6488.tw']);
+  assert.deepEqual(chunkSymbols(symbols, 20).length, 1);
+  assert.equal(chunkSymbols(Array.from({ length: 21 }, (_, i) => `tse_${1000 + i}.tw`)).length, 2);
+  const cards = buildCards(new Map([['3037', listed]]), { stocks: { '6488': { action: 'short', advice: '續空' } } }, true, ['3037']);
+  const own = cards.find((card) => card.code === '3037');
+  const tracked = cards.find((card) => card.code === '6488');
+  assert.equal(own?.advice, null);
+  assert.equal(own?.action, null);
+  assert.equal(tracked?.tracked, true);
+  assert.equal(tracked?.action, 'short');
+  assert.equal(tracked?.advice, '續空');
+  const trailStore = mem();
+  saveTrail(trailStore, '2026-12-15', new Map([['00878', [{ time: '10:01:00', price: 21.86 }]]]));
+  const loaded = loadTrail(trailStore, '2026-12-15');
+  assert.equal(loaded.get('00878')?.[0].price, 21.86);
+  assert.equal(loadTrail(trailStore, '2026-12-16').size, 0);
 });
 
 console.log('all passed');

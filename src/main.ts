@@ -1,9 +1,9 @@
 import './style.css';
-import { fetchQuotes, fetchStatus, StatusHttpError } from './api';
+import { fetchQuoteBoard, fetchStatus, StatusHttpError } from './api';
 import { readConfig, saveApiBase, saveNotify, saveViewKey, type AppConfig } from './config';
-import { quotePollMs } from './market';
-import { buildMock } from './mock';
-import { alertId } from './model';
+import { quotePollMs, taipeiYmd } from './market';
+import { buildMock, MOCK_UNIVERSE } from './mock';
+import { alertId, codesForQuotes } from './model';
 import {
   notifyPermission,
   playAlertSound,
@@ -12,12 +12,27 @@ import {
   takeNewAlerts,
   unlockAudio,
 } from './notify';
-import { QUOTE_EX_CH } from './quote';
+import { normalizeCode, probeSymbols, rememberMarkets, selectQuotes, symbolsFor, type MarketEntry } from './quote';
 import { View, type ViewState } from './render';
-import type { Quote } from './types';
+import { loadTrail, saveTrail, ymdKey } from './trail';
+import type { Quote, StatusPayload } from './types';
 import type { TrailPoint } from './series';
+import {
+  initialWatchlist,
+  loadMarkets,
+  lookupFailedMessage,
+  moveCode,
+  notFoundMessage,
+  removeCode,
+  saveMarkets,
+  saveWatchlist,
+  watchError,
+} from './watchlist';
 
 let config: AppConfig = readConfig(location, localStorage, import.meta.env.VITE_API_BASE);
+let watchlist = initialWatchlist(localStorage, config.mock);
+let markets: Record<string, MarketEntry> = loadMarkets(localStorage);
+let trailDay = ymdKey(taipeiYmd());
 
 const state: ViewState = {
   now: Date.now(),
@@ -38,12 +53,25 @@ const state: ViewState = {
   notifyOn: config.notify,
   notifyPerm: notifyPermission(),
   freshAlertIds: [],
-  trail: new Map(),
+  trail: loadTrail(sessionStorage, trailDay),
+  watchlist,
+  names: namesFrom(markets),
+  watchError: null,
+  watchBusy: false,
 };
 
 let generation = 0;
+let addToken = 0;
 let quoteTimer = 0;
 let statusTimer = 0;
+
+function namesFrom(source: Record<string, MarketEntry>): Record<string, string> {
+  const names: Record<string, string> = {};
+  for (const [code, entry] of Object.entries(source)) {
+    if (entry.name) names[code] = entry.name;
+  }
+  return names;
+}
 
 function syncConfig(): void {
   state.mock = config.mock;
@@ -51,6 +79,8 @@ function syncConfig(): void {
   state.viewKey = config.viewKey;
   state.hasKey = Boolean(config.viewKey);
   state.notifyOn = config.notify;
+  state.watchlist = watchlist;
+  state.names = namesFrom(markets);
   state.showPrivate = computeShowPrivate();
 }
 
@@ -58,6 +88,18 @@ function computeShowPrivate(): boolean {
   if (config.mock) return true;
   if (!config.viewKey || state.statusError === 'auth') return false;
   return state.status != null || state.statusError === 'empty';
+}
+
+function noteTrailDay(): void {
+  const day = ymdKey(taipeiYmd());
+  if (day === trailDay) return;
+  trailDay = day;
+  state.trail = new Map();
+}
+
+function persistTrail(): void {
+  noteTrailDay();
+  saveTrail(sessionStorage, trailDay, state.trail);
 }
 
 function absorbTrail(quotes: Map<string, Quote>, trail: Map<string, TrailPoint[]>): void {
@@ -73,11 +115,30 @@ function absorbTrail(quotes: Map<string, Quote>, trail: Map<string, TrailPoint[]
   }
 }
 
+function seedTrail(extra: Map<string, TrailPoint[]>): void {
+  for (const [code, points] of extra) {
+    if (!state.trail.has(code) && points.length) {
+      state.trail.set(code, points.map((point) => ({ ...point })));
+    }
+  }
+}
+
+function applyMarkets(codes: string[], quotes: Quote[]): void {
+  const next = rememberMarkets(codes, quotes, markets);
+  markets = next;
+  saveMarkets(localStorage, markets);
+  state.names = namesFrom(markets);
+}
+
 function announce(ids: string[]): void {
   if (!ids.length || !state.notifyOn || !state.status?.alerts) return;
   playAlertSound();
   const fresh = state.status.alerts.filter((alert) => ids.includes(alertId(alert))).slice(0, 3);
   for (const alert of fresh) pushNotification(alert);
+}
+
+function quoteCodes(status: StatusPayload | null): string[] {
+  return codesForQuotes(watchlist, config.mock || state.showPrivate ? status : null);
 }
 
 async function pollQuote(gen: number): Promise<void> {
@@ -94,18 +155,25 @@ async function pollQuote(gen: number): Promise<void> {
       state.statusAt = Date.now();
       state.quoteError = null;
       state.statusError = null;
+      seedTrail(bundle.trail);
+      absorbTrail(state.quotes, state.trail);
+      persistTrail();
       state.freshAlertIds = takeNewAlerts(bundle.status.alerts ?? []).map(alertId);
     } else if (!config.apiBase) {
       state.quotes = new Map();
       state.quoteAt = null;
       state.quoteError = null;
     } else {
-      const quotes = await fetchQuotes(config.apiBase, QUOTE_EX_CH);
+      const codes = quoteCodes(state.status);
+      const board = await fetchQuoteBoard(config.apiBase, symbolsFor(codes, markets));
       if (gen !== generation) return;
-      state.quotes = new Map(quotes.map((quote) => [quote.key, quote]));
+      applyMarkets(codes, board.quotes);
+      const picked = selectQuotes(board.quotes);
+      state.quotes = new Map(picked.map((quote) => [quote.key, quote]));
       state.quoteAt = Date.now();
       state.quoteError = null;
       absorbTrail(state.quotes, state.trail);
+      persistTrail();
     }
   } catch (err) {
     if (gen !== generation) return;
@@ -163,6 +231,81 @@ function restart(): void {
   void pollStatus(gen);
 }
 
+function commitWatch(next: string[], clearInput = false): void {
+  watchlist = saveWatchlist(localStorage, next);
+  state.watchlist = watchlist;
+  state.watchError = null;
+  state.watchBusy = false;
+  if (clearInput) view.clearCode();
+  view.render(state);
+}
+
+async function addCode(raw: string): Promise<void> {
+  const message = watchError(raw, watchlist);
+  if (message) {
+    state.watchError = message;
+    state.watchBusy = false;
+    view.render(state);
+    return;
+  }
+  const code = normalizeCode(raw);
+  if (!code) return;
+  if (config.mock) {
+    const known =
+      state.quotes.has(code) ||
+      Boolean(state.status?.stocks?.[code]) ||
+      MOCK_UNIVERSE.includes(code as (typeof MOCK_UNIVERSE)[number]);
+    if (!known) {
+      state.watchError = notFoundMessage(code);
+      state.watchBusy = false;
+      view.render(state);
+      return;
+    }
+    commitWatch([...watchlist, code], true);
+    return;
+  }
+  if (markets[code]) {
+    commitWatch([...watchlist, code], true);
+    restart();
+    return;
+  }
+  if (!config.apiBase) {
+    state.watchError = '尚未設定 API，無法確認這檔股票。';
+    view.render(state);
+    return;
+  }
+  const token = ++addToken;
+  state.watchBusy = true;
+  state.watchError = null;
+  view.render(state);
+  try {
+    const board = await fetchQuoteBoard(config.apiBase, probeSymbols(code));
+    if (token !== addToken) return;
+    const next = rememberMarkets([code], board.quotes, markets);
+    if (!next[code]) {
+      state.watchBusy = false;
+      state.watchError = board.partial ? lookupFailedMessage(code) : notFoundMessage(code);
+      view.render(state);
+      return;
+    }
+    markets = next;
+    saveMarkets(localStorage, markets);
+    state.names = namesFrom(markets);
+    const picked = selectQuotes(board.quotes);
+    for (const quote of picked) {
+      if (quote.key === code) state.quotes.set(quote.key, quote);
+    }
+  } catch {
+    if (token !== addToken) return;
+    state.watchBusy = false;
+    state.watchError = lookupFailedMessage(code);
+    view.render(state);
+    return;
+  }
+  commitWatch([...watchlist, code], true);
+  restart();
+}
+
 async function toggleNotify(): Promise<void> {
   if (state.notifyOn) {
     config.notify = false;
@@ -203,6 +346,16 @@ const view = new View(app, {
     state.freshAlertIds = [];
     syncConfig();
     restart();
+  },
+  onAdd: (code) => void addCode(code),
+  onRemove: (code) => {
+    addToken += 1;
+    commitWatch(removeCode(watchlist, code));
+  },
+  onMove: (code, dir) => {
+    const next = moveCode(watchlist, code, dir);
+    if (next.join() === watchlist.join()) return;
+    commitWatch(next);
   },
 });
 

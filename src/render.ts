@@ -48,12 +48,19 @@ export interface ViewState {
   notifyPerm: NotificationPermission | 'unsupported';
   freshAlertIds: string[];
   trail: Map<string, TrailPoint[]>;
+  watchlist: string[];
+  names: Record<string, string>;
+  watchError: string | null;
+  watchBusy: boolean;
 }
 
 export interface ViewHandlers {
   onToggleNotify: () => void;
   onSave: (apiBase: string, viewKey: string) => void;
   onClearKey: () => void;
+  onAdd: (code: string) => void;
+  onRemove: (code: string) => void;
+  onMove: (code: string, dir: -1 | 1) => void;
 }
 
 interface CardRefs {
@@ -85,6 +92,11 @@ interface CardRefs {
   legend: HTMLElement;
   advice: HTMLElement;
   adviceText: HTMLElement;
+  tag: HTMLElement;
+  tools: HTMLElement;
+  up: HTMLButtonElement;
+  down: HTMLButtonElement;
+  remove: HTMLButtonElement;
   chart: ChartPane;
   lastPrice: number | null;
 }
@@ -171,6 +183,11 @@ export class View {
   private readonly apiInput: HTMLInputElement;
   private readonly keyInput: HTMLInputElement;
   private readonly modeLine: HTMLElement;
+  private readonly brandSub: HTMLElement;
+  private readonly codeInput: HTMLInputElement;
+  private readonly addBtn: HTMLButtonElement;
+  private readonly watchMsg: HTMLElement;
+  private readonly cardsEmpty: HTMLElement;
 
   constructor(
     root: HTMLElement,
@@ -183,7 +200,7 @@ export class View {
             <span class="logo" aria-hidden="true"></span>
             <div>
               <h1>台股當沖監控</h1>
-              <p class="sub">欣興 3037 · 國巨 2327</p>
+              <p class="sub" id="brand-sub">觀察清單</p>
             </div>
             <span class="pill" id="mock-pill" hidden>模擬</span>
           </div>
@@ -208,7 +225,14 @@ export class View {
           </div>
         </header>
         <div id="banners"></div>
+        <form class="watch" id="watch-form">
+          <label class="sr" for="code-input">股票代號</label>
+          <input id="code-input" name="code" type="text" inputmode="text" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="輸入代號，如 2330、6488、00878" />
+          <button type="submit" id="add-btn" class="primary">加入</button>
+        </form>
+        <p class="watch-msg" id="watch-msg" hidden></p>
         <section class="macro" id="macro" aria-label="大盤與外盤"></section>
+        <p class="empty cards-empty" id="cards-empty" hidden>觀察清單是空的。輸入代號後按加入。</p>
         <section class="cards" id="cards" aria-label="個股"></section>
         <section class="lower" id="lower">
           <section class="panel" aria-label="未平倉">
@@ -272,6 +296,11 @@ export class View {
     this.apiInput = root.querySelector('#api-input')!;
     this.keyInput = root.querySelector('#key-input')!;
     this.modeLine = root.querySelector('#mode-line')!;
+    this.brandSub = root.querySelector('#brand-sub')!;
+    this.codeInput = root.querySelector('#code-input')!;
+    this.addBtn = root.querySelector('#add-btn')!;
+    this.watchMsg = root.querySelector('#watch-msg')!;
+    this.cardsEmpty = root.querySelector('#cards-empty')!;
 
     for (const [id, label, sub] of MACRO_IDS) {
       const tile = h('article', 'tile');
@@ -297,6 +326,14 @@ export class View {
       this.handlers.onSave(this.apiInput.value, this.keyInput.value);
       this.dialog.close();
     });
+    root.querySelector('#watch-form')!.addEventListener('submit', (event) => {
+      event.preventDefault();
+      this.handlers.onAdd(this.codeInput.value);
+    });
+  }
+
+  clearCode(): void {
+    this.codeInput.value = '';
   }
 
   openSettings(): void {
@@ -311,6 +348,7 @@ export class View {
     this.renderClock(state);
     this.paintBanners(state);
     this.mockPill.hidden = !state.mock;
+    this.paintWatch(state);
     this.paintMacro(state);
     this.paintCards(state);
     this.lower.hidden = !state.showPrivate;
@@ -386,6 +424,27 @@ export class View {
     );
   }
 
+  private paintWatch(state: ViewState): void {
+    const count = state.watchlist.length;
+    setText(this.brandSub, count ? `觀察 ${count} 檔` : '觀察清單是空的');
+    this.addBtn.disabled = state.watchBusy;
+    setText(this.addBtn, state.watchBusy ? '查詢中' : '加入');
+    const msg = state.watchBusy ? '正在確認上市或上櫃…' : state.watchError;
+    this.watchMsg.hidden = !msg;
+    this.watchMsg.className = state.watchBusy ? 'watch-msg busy' : 'watch-msg';
+    setText(this.watchMsg, msg || '');
+  }
+
+  private cardsOf(state: ViewState): CardModel[] {
+    return buildCards(
+      state.quotes,
+      state.showPrivate ? state.status : null,
+      state.showPrivate,
+      state.watchlist,
+      state.names,
+    );
+  }
+
   private paintMacro(state: ViewState): void {
     const tiles = buildMacro(state.quotes, state.showPrivate ? state.status : null, state.showPrivate);
     const visible = new Set(tiles.map((tile) => tile.id));
@@ -402,7 +461,7 @@ export class View {
   }
 
   private paintCards(state: ViewState): void {
-    const models = buildCards(state.quotes, state.showPrivate ? state.status : null, state.showPrivate);
+    const models = this.cardsOf(state);
     const ymd = taipeiYmd(new Date(state.now));
     const keep = new Set(models.map((card) => card.code));
     for (const code of [...this.cards.keys()]) {
@@ -414,16 +473,17 @@ export class View {
     for (const model of models) {
       let refs = this.cards.get(model.code);
       if (!refs) {
-        refs = mountCard(model.code);
+        refs = mountCard(model.code, this.handlers);
         this.cards.set(model.code, refs);
       }
       this.cardGrid.append(refs.root);
       paintCard(refs, model, state, ymd);
     }
+    this.cardsEmpty.hidden = models.length > 0;
   }
 
   private paintPositions(state: ViewState): void {
-    const cards = buildCards(state.quotes, state.status, true);
+    const cards = this.cardsOf({ ...state, showPrivate: true });
     const views = buildPositions(state.status, cards);
     const keep = new Set(views.map((view) => view.id));
     for (const [id, refs] of this.positions) {
@@ -520,7 +580,13 @@ export class View {
 
 function titleFor(state: ViewState, session: SessionInfo): string {
   if (session.urgent) return `${session.label} ${session.countdown}`;
-  const cards = buildCards(state.quotes, state.showPrivate ? state.status : null, state.showPrivate);
+  const cards = buildCards(
+    state.quotes,
+    state.showPrivate ? state.status : null,
+    state.showPrivate,
+    state.watchlist,
+    state.names,
+  );
   const bits = cards
     .filter((card) => card.price != null)
     .slice(0, 2)
@@ -528,7 +594,7 @@ function titleFor(state: ViewState, session: SessionInfo): string {
   return bits.length ? `${bits.join(' · ')} · 當沖` : '台股當沖監控';
 }
 
-function mountCard(code: string): CardRefs {
+function mountCard(code: string, handlers: ViewHandlers): CardRefs {
   const root = h('article', 'card');
   root.dataset.code = code;
   const head = h('header', 'card-head');
@@ -538,7 +604,25 @@ function mountCard(code: string): CardRefs {
   id.append(name, codeEl);
   const badge = h('span', 'badge');
   badge.hidden = true;
-  head.append(id, badge);
+  const tag = h('span', 'tag-ai', 'AI追蹤中');
+  tag.hidden = true;
+  const up = h('button', 'tool', '上') as HTMLButtonElement;
+  const down = h('button', 'tool', '下') as HTMLButtonElement;
+  const remove = h('button', 'tool tool-remove', '移除') as HTMLButtonElement;
+  up.type = 'button';
+  down.type = 'button';
+  remove.type = 'button';
+  up.setAttribute('aria-label', `上移 ${code}`);
+  down.setAttribute('aria-label', `下移 ${code}`);
+  remove.setAttribute('aria-label', `移除 ${code}`);
+  up.addEventListener('click', () => handlers.onMove(code, -1));
+  down.addEventListener('click', () => handlers.onMove(code, 1));
+  remove.addEventListener('click', () => handlers.onRemove(code));
+  const tools = h('div', 'card-tools');
+  tools.append(up, down, remove);
+  const actions = h('div', 'card-actions');
+  actions.append(tag, badge, tools);
+  head.append(id, actions);
 
   const price = h('div', 'card-price', '—');
   const change = h('div', 'card-change', '—');
@@ -638,6 +722,11 @@ function mountCard(code: string): CardRefs {
     legend,
     advice,
     adviceText,
+    tag,
+    tools,
+    up,
+    down,
+    remove,
     chart,
     lastPrice: null,
   };
@@ -651,6 +740,11 @@ function paintCard(
 ): void {
   setText(refs.name, card.name);
   setText(refs.code, card.code);
+  refs.root.classList.toggle('is-tracked', card.tracked);
+  refs.tag.hidden = !card.tracked;
+  refs.tools.hidden = !card.inWatch;
+  refs.up.disabled = !card.canUp;
+  refs.down.disabled = !card.canDown;
   const action = actionOf(card);
   refs.badge.hidden = !action;
   if (action) {
