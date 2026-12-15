@@ -1,5 +1,5 @@
 export interface Env {
-  STATUS: KVNamespace;
+  STATUS_DB: D1Database;
   WRITE_KEY?: string;
   VIEW_KEY?: string;
 }
@@ -171,7 +171,11 @@ async function handlePostStatus(request: Request, env: Env): Promise<Response> {
   }
   const server_ts = new Date().toISOString();
   const stored = { ...(parsed as Record<string, unknown>), server_ts };
-  await env.STATUS.put('status', JSON.stringify(stored));
+  await env.STATUS_DB.prepare(
+    "INSERT INTO kv (key, value, updated_at) VALUES ('status', ?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?1, updated_at = ?2",
+  )
+    .bind(JSON.stringify(stored), server_ts)
+    .run();
   return json(request, { ok: true, server_ts });
 }
 
@@ -180,7 +184,7 @@ async function handleGetStatus(request: Request, env: Env): Promise<Response> {
   if (!(await tokenMatches(url.searchParams.get('k') || '', env.VIEW_KEY || ''))) {
     return json(request, { ok: false, error: 'unauthorized' }, 401);
   }
-  const raw = await env.STATUS.get('status');
+  const raw = await env.STATUS_DB.prepare("SELECT value FROM kv WHERE key = 'status'").first<string>('value');
   if (!raw) return json(request, { ok: false, error: 'not_found', message: '尚無狀態' }, 404);
   const headers = new Headers();
   headers.set('Content-Type', 'application/json; charset=utf-8');

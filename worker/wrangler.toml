@@ -2,8 +2,9 @@ name = "twstock-daytrade-monitor"
 main = "src/index.ts"
 compatibility_date = "2026-12-01"
 
-# 部署前先執行：npx wrangler kv namespace create STATUS
-# 把印出的 id 換掉下面的佔位字串。不要把真正的金鑰寫進這個檔案。
-[[kv_namespaces]]
-binding = "STATUS"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+# CLOUDFLARE_API_TOKEN 沒有 KV 權限，改用 D1 存狀態（單一資料列 key='status'）。
+# 資料庫 id 不是機密。
+[[d1_databases]]
+binding = "STATUS_DB"
+database_name = "twstock-daytrade-monitor"
+database_id = "7736d3b0-3599-4810-bb42-edd3e1dc3bd7"
