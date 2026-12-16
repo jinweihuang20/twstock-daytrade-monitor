@@ -1,4 +1,4 @@
-import { alertId } from './model';
+import { alertBody, alertChip, alertId } from './model';
 import type { AlertItem } from './types';
 
 let ctx: AudioContext | null = null;
@@ -56,9 +56,10 @@ export async function requestNotifyPermission(): Promise<NotificationPermission 
 
 export function pushNotification(alert: AlertItem): void {
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
-  const title = alert.code ? `${alert.code} 警示` : '當沖警示';
+  const chip = alertChip(alert);
+  const title = chip ? `${chip} 警示` : '當沖警示';
   try {
-    new Notification(title, { body: alert.text, lang: 'zh-TW', tag: alertId(alert) });
+    new Notification(title, { body: alertBody(alert.text, alert.code), lang: 'zh-TW', tag: alertId(alert) });
   } catch {
     // iOS only shows system notifications for an installed home-screen app.
   }

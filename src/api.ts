@@ -1,5 +1,12 @@
 import { chunkSymbols, parseMis, stampMarket } from './quote';
-import type { Market, Quote, StatusPayload } from './types';
+import type { RemoteCode, WatchlistDoc } from './watchlist';
+import type { Market, Quote, StatusPayload, TradeFill } from './types';
+
+export interface TradesDoc {
+  date: string;
+  trades: TradeFill[];
+  updated: number;
+}
 
 export class StatusHttpError extends Error {
   constructor(
@@ -112,4 +119,124 @@ export async function fetchStatus(apiBase: string, viewKey: string): Promise<Sta
     throw new StatusHttpError('network', `狀態失敗（${res.status}）`);
   }
   return data as StatusPayload;
+}
+
+async function fetchJson(url: string, init: RequestInit, fallback: string): Promise<{ res: Response; data: unknown }> {
+  let res: Response;
+  try {
+    res = await fetch(url, { ...init, signal: withTimeout(8000), cache: 'no-store' });
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') throw err;
+    throw new Error(fallback);
+  }
+  const data = await readJson(res);
+  return { res, data };
+}
+
+function asWatch(data: unknown): WatchlistDoc {
+  if (!data || typeof data !== 'object') return { codes: [], updated: 0 };
+  const row = data as { codes?: unknown; updated?: unknown };
+  const codes: RemoteCode[] = [];
+  if (Array.isArray(row.codes)) {
+    for (const item of row.codes) {
+      if (!item || typeof item !== 'object') continue;
+      const code = item as { code?: unknown; ex?: unknown; name?: unknown };
+      if (typeof code.code !== 'string') continue;
+      if (code.ex !== 'tse' && code.ex !== 'otc') continue;
+      const entry: RemoteCode = { code: code.code, ex: code.ex };
+      if (typeof code.name === 'string' && code.name.trim()) entry.name = code.name.trim();
+      codes.push(entry);
+    }
+  }
+  return { codes, updated: typeof row.updated === 'number' ? row.updated : 0 };
+}
+
+function asTrades(data: unknown, date: string): TradesDoc {
+  if (!data || typeof data !== 'object') return { date, trades: [], updated: 0 };
+  const row = data as { date?: unknown; trades?: unknown; updated?: unknown };
+  const trades: TradeFill[] = [];
+  if (Array.isArray(row.trades)) {
+    for (const item of row.trades) {
+      if (!item || typeof item !== 'object') continue;
+      const t = item as Partial<TradeFill>;
+      if (typeof t.id !== 'string' || typeof t.code !== 'string') continue;
+      if (t.side !== 'long' && t.side !== 'short') continue;
+      if (t.action !== 'open' && t.action !== 'close') continue;
+      if (typeof t.price !== 'number' || typeof t.lots !== 'number' || typeof t.time !== 'string') continue;
+      if (t.src !== 'web' && t.src !== 'bot') continue;
+      trades.push({
+        id: t.id,
+        code: t.code,
+        side: t.side,
+        action: t.action,
+        price: t.price,
+        lots: t.lots,
+        time: t.time,
+        src: t.src,
+      });
+    }
+  }
+  return {
+    date: typeof row.date === 'string' ? row.date : date,
+    trades,
+    updated: typeof row.updated === 'number' ? row.updated : 0,
+  };
+}
+
+function failMessage(data: unknown, status: number, fallback: string): string {
+  const message = data && typeof data === 'object' ? (data as { message?: string }).message : undefined;
+  return message || `${fallback}（${status}）`;
+}
+
+export async function fetchWatchlist(apiBase: string, viewKey: string): Promise<WatchlistDoc> {
+  const { res, data } = await fetchJson(
+    `${apiBase}/watchlist?k=${encodeURIComponent(viewKey)}`,
+    { method: 'GET' },
+    '觀察清單連線失敗',
+  );
+  if (res.status === 401) throw new Error('檢視金鑰不正確');
+  if (!res.ok) throw new Error(failMessage(data, res.status, '觀察清單失敗'));
+  return asWatch(data);
+}
+
+export async function putWatchlist(apiBase: string, viewKey: string, codes: RemoteCode[]): Promise<WatchlistDoc> {
+  const { res, data } = await fetchJson(
+    `${apiBase}/watchlist?k=${encodeURIComponent(viewKey)}`,
+    { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ codes }) },
+    '觀察清單連線失敗',
+  );
+  if (res.status === 401) throw new Error('檢視金鑰不正確');
+  if (!res.ok) throw new Error(failMessage(data, res.status, '觀察清單失敗'));
+  return asWatch(data);
+}
+
+export async function fetchTrades(apiBase: string, viewKey: string, date: string): Promise<TradesDoc> {
+  const { res, data } = await fetchJson(
+    `${apiBase}/trades?date=${encodeURIComponent(date)}&k=${encodeURIComponent(viewKey)}`,
+    { method: 'GET' },
+    '成交連線失敗',
+  );
+  if (res.status === 401) throw new Error('檢視金鑰不正確');
+  if (!res.ok) throw new Error(failMessage(data, res.status, '成交失敗'));
+  return asTrades(data, date);
+}
+
+export async function putTrades(
+  apiBase: string,
+  viewKey: string,
+  date: string,
+  trades: TradeFill[],
+): Promise<TradesDoc> {
+  const { res, data } = await fetchJson(
+    `${apiBase}/trades?date=${encodeURIComponent(date)}&k=${encodeURIComponent(viewKey)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trades }),
+    },
+    '成交連線失敗',
+  );
+  if (res.status === 401) throw new Error('檢視金鑰不正確');
+  if (!res.ok) throw new Error(failMessage(data, res.status, '成交失敗'));
+  return asTrades(data, date);
 }

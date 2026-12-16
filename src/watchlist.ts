@@ -93,3 +93,63 @@ export function notFoundMessage(code: string): string {
 export function lookupFailedMessage(code: string): string {
   return `查詢「${code}」失敗，請稍後再試。`;
 }
+
+export interface RemoteCode {
+  code: string;
+  ex: 'tse' | 'otc';
+  name?: string;
+}
+
+export interface WatchlistDoc {
+  codes: RemoteCode[];
+  updated: number;
+}
+
+/** A device that never saved a list should pick up a watchlist another device already pushed. */
+export function shouldAdoptWatchlist(explicit: boolean, remoteUpdated: number): boolean {
+  return !explicit && Number.isFinite(remoteUpdated) && remoteUpdated > 0;
+}
+
+export function clipName(name: string, max = 20): string {
+  return [...name.trim()].slice(0, max).join('');
+}
+
+export function marketsFromRemote(
+  codes: readonly RemoteCode[],
+  prev: Record<string, MarketEntry>,
+): Record<string, MarketEntry> {
+  const next = { ...prev };
+  for (const row of codes) {
+    const code = normalizeCode(row.code);
+    if (!code) continue;
+    if (row.ex !== 'tse' && row.ex !== 'otc') continue;
+    const name = clipName(row.name || next[code]?.name || '');
+    next[code] = { market: row.ex, name };
+  }
+  return next;
+}
+
+/** Full watchlist body. Codes without a known board stay pending so a partial PUT cannot drop them. */
+export function watchPayload(
+  codes: readonly string[],
+  markets: Record<string, MarketEntry | undefined>,
+): { codes: RemoteCode[]; pending: string[] } {
+  const out: RemoteCode[] = [];
+  const pending: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of codes) {
+    const code = normalizeCode(raw);
+    if (!code || seen.has(code)) continue;
+    seen.add(code);
+    const market = markets[code];
+    if (!market || (market.market !== 'tse' && market.market !== 'otc')) {
+      pending.push(code);
+      continue;
+    }
+    const name = clipName(market.name || '');
+    const row: RemoteCode = { code, ex: market.market };
+    if (name) row.name = name;
+    out.push(row);
+  }
+  return { codes: out, pending };
+}

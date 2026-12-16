@@ -1,6 +1,6 @@
 import { formatTaipeiClock, formatTaipeiIso, getSession, sessionDay, taipeiAt, taipeiParts } from './market';
 import type { TrailPoint } from './series';
-import type { BookLevel, Quote, StatusPayload, Tick } from './types';
+import type { BookLevel, Quote, StatusPayload, Tick, TradeFill } from './types';
 
 export const MOCK_UNIVERSE = ['3037', '2327', '2330', '00878', '6488'] as const;
 
@@ -9,6 +9,7 @@ export interface MockBundle {
   status: StatusPayload;
   frozen: boolean;
   trail: Map<string, TrailPoint[]>;
+  trades: TradeFill[];
 }
 
 type Frame = [number, number];
@@ -366,8 +367,42 @@ export function buildMock(now = new Date(), opts?: { nearStop?: boolean }): Mock
     ],
     closed_trades: [{ code: '3037', side: 'short', entry: 595, exit: 582, pnl_per_share: 13 }],
     alerts: [
-      { ts: '12:22', code: '3037', text: '跌破 555，空單續抱，停損 561，破 555 移 558 看 550' },
-      { ts: '10:02', code: '3037', text: '跌破 561.5 後續弱，不摸多。' },
+      {
+        ts: '12:28',
+        code: '2330',
+        name: '台積電',
+        text: '2330 台積電｜跌破 1065，觀察清單標的轉弱，不追多。',
+      },
+      {
+        ts: '12:22',
+        code: '3037',
+        name: '欣興',
+        text: '3037 欣興｜跌破 555，空單續抱，停損 561，破 555 移 558 看 550',
+      },
+      {
+        ts: '11:41',
+        code: '00878',
+        name: '國泰永續高股息',
+        text: '00878 國泰永續高股息｜跌破 21.90，觀察清單 ETF 偏弱。',
+      },
+      {
+        ts: '10:48',
+        code: '6488',
+        name: '環球晶',
+        text: '6488 環球晶｜反彈不過 495，空單續抱。',
+      },
+      {
+        ts: '10:02',
+        code: '3037',
+        name: '欣興',
+        text: '3037 欣興｜跌破 561.5 後續弱，不摸多。',
+      },
+      {
+        ts: '09:22',
+        code: '2327',
+        name: '國巨',
+        text: '2327 國巨｜衝高 336 後回落，不進場。',
+      },
     ],
     ticks: { '3037': ticks3037, '2327': ticks2327, '2330': ticks2330, '6488': ticks6488 },
   };
@@ -382,5 +417,57 @@ export function buildMock(now = new Date(), opts?: { nearStop?: boolean }): Mock
     ['OTC', otc],
   ]);
   const trail = new Map<string, TrailPoint[]>([['00878', ticksToTrail(ticks878)]]);
-  return { quotes, status, frozen: anchor.frozen, trail };
+  const trades: TradeFill[] = [
+    {
+      id: 'mock-3037-open-a',
+      code: '3037',
+      side: 'short',
+      action: 'open',
+      price: 595,
+      lots: 1,
+      time: '09:12:08',
+      src: 'web',
+    },
+    {
+      id: 'mock-3037-open-b',
+      code: '3037',
+      side: 'short',
+      action: 'open',
+      price: 571,
+      lots: 1,
+      time: '09:46:20',
+      src: 'web',
+    },
+    {
+      id: 'mock-3037-close-a',
+      code: '3037',
+      side: 'short',
+      action: 'close',
+      price: 582,
+      lots: 1,
+      time: '10:01:33',
+      src: 'web',
+    },
+    {
+      id: 'mock-2330-open',
+      code: '2330',
+      side: 'long',
+      action: 'open',
+      price: 1088,
+      lots: 1,
+      time: '09:22:10',
+      src: 'web',
+    },
+    {
+      id: 'mock-2330-close',
+      code: '2330',
+      side: 'long',
+      action: 'close',
+      price: 1064,
+      lots: 1,
+      time: '11:10:05',
+      src: 'bot',
+    },
+  ];
+  return { quotes, status, frozen: anchor.frozen, trail, trades };
 }

@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import { readConfig, sanitizeApiBase } from '../src/config.ts';
 import { formatPct, formatPrice, formatSigned, isNearStop, isStale } from '../src/format.ts';
 import { getSession, quotePollMs, taipeiAt } from '../src/market.ts';
-import { buildCards, buildPositions, buildTrades, listCards } from '../src/model.ts';
+import { alertBody, alertChip, buildCards, buildPositions, buildTrades, listCards } from '../src/model.ts';
+import { roundToTick, tickSize } from '../src/ticks.ts';
+import { closableLots, deriveDay, mergeTrades, overlayTradeStatus, validateTradeInput } from '../src/trades.ts';
+import type { TradeFill } from '../src/types.ts';
+import { shouldAdoptWatchlist, watchPayload } from '../src/watchlist.ts';
 import {
   chunkSymbols,
   parseLevels,
@@ -15,7 +19,7 @@ import {
 import { buildSeries } from '../src/series.ts';
 import { loadTrail, saveTrail } from '../src/trail.ts';
 import { moveCode, saveWatchlist, watchError } from '../src/watchlist.ts';
-import { parseExCh } from '../worker/src/index.ts';
+import worker, { parseExCh, parseTradesBody, parseWatchlistBody } from '../worker/src/index.ts';
 import type { Quote, StatusPayload } from '../src/types.ts';
 
 function mem() {
@@ -246,6 +250,272 @@ check('觀察清單與市場', () => {
   const loaded = loadTrail(trailStore, '2026-12-15');
   assert.equal(loaded.get('00878')?.[0].price, 21.86);
   assert.equal(loadTrail(trailStore, '2026-12-16').size, 0);
+});
+
+function fill(partial: Partial<TradeFill> & Pick<TradeFill, 'id' | 'time'>): TradeFill {
+  return {
+    code: '3037',
+    side: 'short',
+    action: 'open',
+    price: 571,
+    lots: 1,
+    src: 'web',
+    ...partial,
+  };
+}
+
+check('警示名稱與升降單位', () => {
+  const alert = { ts: '12:22', code: '3037', name: '欣興', text: '3037 欣興｜跌破 555，空單續抱' };
+  assert.equal(alertChip(alert), '3037 欣興');
+  assert.equal(alertChip({ ts: '12:22', code: '2330', text: '2330 台積電｜不追' }, '台積電'), '2330 台積電');
+  assert.equal(alertChip({ ts: '12:22', code: '6488', text: '反彈不過' }), '6488');
+  assert.equal(alertBody(alert.text, '3037'), '跌破 555，空單續抱');
+  assert.equal(alertBody('跌破 555', '3037'), '跌破 555');
+  assert.equal(alertBody('3037 欣興｜', '3037'), '3037 欣興｜');
+  assert.equal(roundToTick(555.5), 556);
+  assert.equal(roundToTick(323.5), 323.5);
+  assert.equal(roundToTick(1064), 1065);
+  assert.equal(roundToTick(21.86), 21.85);
+  assert.equal(roundToTick(10.03), 10.05);
+  assert.equal(tickSize(9.5), 0.01);
+  assert.equal(tickSize(5000), 10);
+  const checked = validateTradeInput({ code: '3037', side: 'short', action: 'open', price: 555.5, lots: 1, time: '09:46' });
+  assert.equal(checked.ok, true);
+  if (checked.ok) {
+    assert.equal(checked.price, 556);
+    assert.equal(checked.time, '09:46:00');
+  }
+  assert.equal(validateTradeInput({ code: '3037', side: 'long', action: 'open', price: 10, lots: 0, time: '09:00:00' }).ok, false);
+});
+
+check('成交損益與合併', () => {
+  const opens = [
+    fill({ id: 'open-595', time: '09:12:00', price: 595 }),
+    fill({ id: 'open-571', time: '09:46:00', price: 571 }),
+    fill({ id: 'close-582', time: '10:01:00', action: 'close', price: 582 }),
+  ];
+  const book = deriveDay(opens);
+  assert.equal(book.closed.length, 1);
+  assert.equal(book.closed[0].entry, 595);
+  assert.equal(book.closed[0].pnlShare, 13);
+  assert.equal(book.closed[0].pnlNT, 13000);
+  assert.equal(book.realizedNT, 13000);
+  assert.equal(book.positions.length, 1);
+  assert.equal(book.positions[0].entry, 571);
+  assert.equal(book.positions[0].lots, 1);
+  assert.equal(closableLots(opens, '3037', 'short'), 1);
+  assert.equal(closableLots(opens, '3037', 'short', 'close-582'), 2);
+
+  const fifo = deriveDay([
+    fill({ id: 'a', code: '2330', side: 'long', time: '09:00:00', price: 100 }),
+    fill({ id: 'b', code: '2330', side: 'long', time: '09:05:00', price: 120 }),
+    fill({ id: 'c', code: '2330', side: 'long', action: 'close', time: '09:10:00', price: 110 }),
+  ]);
+  assert.equal(fifo.closed[0].entry, 100);
+  assert.equal(fifo.closed[0].pnlShare, 10);
+  assert.equal(fifo.closed[0].pnlNT, 10000);
+  assert.equal(fifo.positions[0].entry, 120);
+
+  const two = overlayTradeStatus(null, [fill({ id: 's', time: '09:01:00', price: 571, lots: 2 })]);
+  const [pos] = buildPositions(two, [
+    {
+      code: '3037',
+      name: '欣興',
+      price: 555.5,
+      synthetic: false,
+      prev: null,
+      change: null,
+      changePct: null,
+      dir: 'down',
+      open: null,
+      high: null,
+      low: null,
+      volume: null,
+      vwap: null,
+      time: '',
+      bids: [],
+      asks: [],
+      bidTotal: null,
+      askTotal: null,
+      advice: null,
+      action: null,
+      tracked: false,
+      inWatch: true,
+      canUp: false,
+      canDown: false,
+    },
+  ]);
+  assert.equal(pos.side, 'short');
+  assert.equal(pos.entry, 571);
+  assert.equal(pos.qty, 2);
+  assert.equal(pos.pnlShare, 15.5);
+  assert.equal(pos.pnlLot, 15500);
+  assert.equal(pos.pnlPos, 31000);
+  const summary = buildTrades(overlayTradeStatus(null, opens).closed_trades);
+  assert.equal(summary.totalNT, 13000);
+  assert.equal(summary.assumedLots, false);
+
+  const bot = fill({ id: 'bot-trade1', time: '10:00:00', price: 570, src: 'bot' });
+  const web = fill({ id: 'web-trade1', time: '10:01:00', side: 'long', price: 100 });
+  const added = fill({ id: 'web-trade2', code: '2327', time: '10:02:00', side: 'long', price: 50 });
+  const merged = mergeTrades([bot, web], [{ ...web, price: 101 }, added], ['web-trade1', 'web-trade2'], []);
+  assert.deepEqual(
+    merged.map((row) => [row.id, row.price]),
+    [
+      ['bot-trade1', 570],
+      ['web-trade1', 101],
+      ['web-trade2', 50],
+    ],
+  );
+  assert.equal(merged[0].src, 'bot');
+  const kept = mergeTrades([bot, web], [{ ...web, price: 101 }], [], ['web-trade1']);
+  assert.deepEqual(kept.map((row) => row.id), ['bot-trade1']);
+});
+
+check('觀察清單同步', () => {
+  assert.equal(shouldAdoptWatchlist(false, 10), true);
+  assert.equal(shouldAdoptWatchlist(true, 10), false);
+  assert.equal(shouldAdoptWatchlist(false, 0), false);
+  const pending = watchPayload(['3037', '6488'], { '3037': { market: 'tse', name: '欣興' } });
+  assert.deepEqual(pending.codes, [{ code: '3037', ex: 'tse', name: '欣興' }]);
+  assert.deepEqual(pending.pending, ['6488']);
+  const longName = watchPayload(['2330'], {
+    '2330': { market: 'tse', name: '一二三四五六七八九十一二三四五六七八九十一' },
+  });
+  assert.equal(longName.codes[0].name?.length, 20);
+  const parsed = parseWatchlistBody({
+    codes: [
+      { code: '2330', ex: 'tse', name: '台積電' },
+      { code: '2330', ex: 'otc', name: '重複' },
+      { code: '6488', ex: 'otc' },
+    ],
+  });
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.deepEqual(parsed.codes, [
+      { code: '2330', ex: 'tse', name: '台積電' },
+      { code: '6488', ex: 'otc' },
+    ]);
+  }
+  assert.equal(parseWatchlistBody({ codes: [{ code: '2330', ex: 'us' }] }).ok, false);
+  assert.equal(parseWatchlistBody({ codes: [{ code: '12', ex: 'tse' }] }).ok, false);
+  assert.equal(parseWatchlistBody({ codes: [{ code: '2330', ex: 'tse', name: '一二三四五六七八九十一二三四五六七八九十一' }] }).ok, false);
+  assert.equal(parseWatchlistBody({ codes: Array.from({ length: 31 }, (_, i) => ({ code: String(1000 + i), ex: 'tse' })) }).ok, false);
+  const trades = parseTradesBody({
+    trades: [
+      { id: 'trade-0001', code: '3037', side: 'short', action: 'open', price: 571, lots: 1, time: '12:36', src: 'web' },
+      { id: 'trade-0001', code: '3037', side: 'short', action: 'open', price: 572, lots: 1, time: '12:36:05', src: 'bot' },
+    ],
+  });
+  assert.equal(trades.ok, true);
+  if (trades.ok) {
+    assert.equal(trades.trades.length, 1);
+    assert.equal(trades.trades[0].price, 572);
+    assert.equal(trades.trades[0].time, '12:36:05');
+    assert.equal(trades.trades[0].src, 'bot');
+  }
+  assert.equal(parseTradesBody({ trades: [{ id: 'trade-0001', code: '3037', side: 'short', action: 'open', price: 1, lots: 0, time: '12:36:05', src: 'web' }] }).ok, false);
+  assert.equal(parseTradesBody({ trades: [{ id: 'x', code: '3037', side: 'up', action: 'open', price: 1, lots: 1, time: '12:36:05', src: 'web' }] }).ok, false);
+});
+
+function memoryDb() {
+  const rows = new Map<string, string>();
+  return {
+    prepare(sql: string) {
+      const state = { args: [] as unknown[] };
+      const api = {
+        bind(...args: unknown[]) {
+          state.args = args;
+          return api;
+        },
+        async run() {
+          if (sql.includes('INSERT')) rows.set(String(state.args[0]), String(state.args[1]));
+          return { success: true };
+        },
+        async first(column?: string) {
+          if (!sql.includes('SELECT')) return null;
+          const value = rows.get(String(state.args[0]));
+          if (value == null) return null;
+          return column ? value : { value };
+        },
+      };
+      return api;
+    },
+  };
+}
+
+async function checkAsync(name: string, fn: () => Promise<void>) {
+  try {
+    await fn();
+    console.log(`ok  ${name}`);
+  } catch (err) {
+    console.error(`FAIL ${name}`);
+    throw err;
+  }
+}
+
+const env = { STATUS_DB: memoryDb(), WRITE_KEY: 'write-secret', VIEW_KEY: 'view-secret' };
+
+async function call(path: string, init?: RequestInit): Promise<Response> {
+  return worker.fetch(new Request(`https://worker.test${path}`, init), env as never, {} as never);
+}
+
+await checkAsync('觀察清單與成交路由', async () => {
+  const denied = await call('/watchlist');
+  assert.equal(denied.status, 401);
+  const missing = await call('/watchlist?k=view-secret');
+  assert.equal(missing.status, 200);
+  assert.deepEqual(await missing.json(), { codes: [], updated: 0 });
+  const put = await call('/watchlist?k=view-secret', {
+    method: 'PUT',
+    body: JSON.stringify({
+      codes: [
+        { code: '2330', ex: 'tse', name: '台積電' },
+        { code: '2330', ex: 'otc' },
+      ],
+    }),
+  });
+  assert.equal(put.status, 200);
+  const stored = (await put.json()) as { codes: { code: string }[]; updated: number };
+  assert.equal(stored.codes.length, 1);
+  assert.equal(stored.codes[0].code, '2330');
+  assert.ok(stored.updated > 0);
+  const byWrite = await call('/watchlist', { headers: { Authorization: 'Bearer write-secret' } });
+  assert.equal(byWrite.status, 200);
+  const writePut = await call('/watchlist', {
+    method: 'PUT',
+    headers: { Authorization: 'Bearer write-secret' },
+    body: JSON.stringify({ codes: [] }),
+  });
+  assert.equal(writePut.status, 401);
+  const opt = await call('/watchlist', { method: 'OPTIONS' });
+  assert.equal(opt.status, 204);
+  assert.equal(opt.headers.get('access-control-allow-origin'), '*');
+  assert.match(opt.headers.get('access-control-allow-methods') || '', /PUT/);
+
+  const noDate = await call('/trades?k=view-secret');
+  assert.equal(noDate.status, 400);
+  const empty = await call('/trades?date=20261216', { headers: { Authorization: 'Bearer write-secret' } });
+  assert.equal(empty.status, 200);
+  assert.deepEqual(await empty.json(), { date: '20261216', trades: [], updated: 0 });
+  const save = await call('/trades?date=20261216&k=view-secret', {
+    method: 'PUT',
+    body: JSON.stringify({
+      trades: [
+        { id: 'trade-0001', code: '3037', side: 'short', action: 'open', price: 571, lots: 1, time: '09:46:20', src: 'web' },
+        { id: 'bot-trade01', code: '2330', side: 'long', action: 'close', price: 1064, lots: 1, time: '11:10:05', src: 'bot' },
+      ],
+    }),
+  });
+  assert.equal(save.status, 200);
+  const again = (await (await call('/trades?date=20261216&k=view-secret')).json()) as { trades: { src: string }[] };
+  assert.equal(again.trades.length, 2);
+  assert.equal(again.trades[1].src, 'bot');
+  const bad = await call('/trades?date=20261216&k=view-secret', {
+    method: 'PUT',
+    body: JSON.stringify({ trades: [{ id: 'trade-0001', code: '3037', side: 'short', action: 'open', price: 0, lots: 1, time: '09:46:20', src: 'web' }] }),
+  });
+  assert.equal(bad.status, 400);
 });
 
 console.log('all passed');
