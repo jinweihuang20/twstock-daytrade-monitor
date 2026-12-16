@@ -410,6 +410,31 @@ export function alertId(alert: AlertItem): string {
   return `${alert.ts}|${alert.code ?? ''}|${alert.text}`;
 }
 
+const ALERT_PREFIX = /^([0-9A-Z]{4,6})(?:\s+(\S+))?\s*[｜|]\s*/;
+
+/** Chip label. Prefer the payload name, then a quote or watchlist name. */
+export function alertChip(alert: AlertItem, fallbackName = ''): string {
+  const code = (alert.code || '').trim();
+  const name = (alert.name || fallbackName || '').trim();
+  if (code && name) return `${code} ${name}`;
+  return code || name;
+}
+
+/**
+ * Body text for an alert. When the engine already prefixed "<code> <name>｜",
+ * drop that prefix so the chip is the only place the code is printed.
+ */
+export function alertBody(text: string, code?: string): string {
+  const raw = text ?? '';
+  if (!code || !raw.startsWith(code)) return raw;
+  const match = ALERT_PREFIX.exec(raw);
+  if (match && match[1] === code) {
+    const rest = raw.slice(match[0].length).trim();
+    return rest || raw;
+  }
+  return raw;
+}
+
 export function statusEpoch(status: StatusPayload | null): number | null {
   if (!status) return null;
   for (const raw of [status.ts, status.server_ts]) {

@@ -72,7 +72,19 @@ export interface ClosedTrade {
 export interface AlertItem {
   ts: string;
   code?: string;
+  name?: string;
   text: string;
+}
+
+export interface TradeFill {
+  id: string;
+  code: string;
+  side: 'long' | 'short';
+  action: 'open' | 'close';
+  price: number;
+  lots: number;
+  time: string;
+  src: 'web' | 'bot';
 }
 
 export type Tick = [string, number] | [string, number, number];

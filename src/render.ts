@@ -9,9 +9,11 @@ import {
   formatSigned,
   isStale,
 } from './format';
-import { getSession, taipeiYmd, type SessionInfo } from './market';
+import { formatTaipeiClock, getSession, taipeiYmd, type SessionInfo } from './market';
 import {
   actionOf,
+  alertBody,
+  alertChip,
   alertId,
   buildCards,
   buildMacro,
@@ -25,8 +27,10 @@ import {
   type CardModel,
   type PositionView,
 } from './model';
+import { roundToTick, tickSize } from './ticks';
+import { closableLots, deriveDay, overlayTradeStatus, validateTradeInput, type CodeBook, type DayBook } from './trades';
 import { buildSeries, type TrailPoint } from './series';
-import type { Dir, Quote, StatusPayload } from './types';
+import type { Dir, Quote, StatusPayload, TradeFill } from './types';
 
 export interface ViewState {
   now: number;
@@ -52,6 +56,11 @@ export interface ViewState {
   names: Record<string, string>;
   watchError: string | null;
   watchBusy: boolean;
+  sync: 'off' | 'pending' | 'ok' | 'error';
+  trades: TradeFill[];
+  tradesLive: boolean;
+  showTrades: boolean;
+  tradeError: string | null;
 }
 
 export interface ViewHandlers {
@@ -61,6 +70,8 @@ export interface ViewHandlers {
   onAdd: (code: string) => void;
   onRemove: (code: string) => void;
   onMove: (code: string, dir: -1 | 1) => void;
+  onSaveTrade: (fill: TradeFill) => void;
+  onDeleteTrade: (id: string) => void;
 }
 
 interface CardRefs {
@@ -93,12 +104,26 @@ interface CardRefs {
   advice: HTMLElement;
   adviceText: HTMLElement;
   tag: HTMLElement;
+  alertPill: HTMLElement;
   tools: HTMLElement;
   up: HTMLButtonElement;
   down: HTMLButtonElement;
   remove: HTMLButtonElement;
   chart: ChartPane;
   lastPrice: number | null;
+  trade: HTMLElement;
+  tradePos: HTMLElement;
+  tradeClosed: HTMLElement;
+  tradeActions: HTMLElement;
+  tradeForm: HTMLFormElement;
+  tradeTitle: HTMLElement;
+  tradePrice: HTMLInputElement;
+  tradeTime: HTMLInputElement;
+  tradeLots: HTMLInputElement;
+  tradeMsg: HTMLElement;
+  tradeFills: HTMLElement;
+  tradeSig: string;
+  formKey: string;
 }
 
 interface PosRefs {
@@ -175,10 +200,28 @@ export class View {
   private readonly macro: HTMLElement;
   private readonly macroTiles = new Map<string, { root: HTMLElement; value: HTMLElement; change: HTMLElement }>();
   private readonly cardGrid: HTMLElement;
-  private readonly lower: HTMLElement;
+  private readonly strip: HTMLElement;
   private readonly positionHost: HTMLElement;
   private readonly alertHost: HTMLElement;
   private readonly tradeHost: HTMLElement;
+  private readonly alertBar: HTMLButtonElement;
+  private readonly alertBarMain: HTMLElement;
+  private readonly unreadEl: HTMLElement;
+  private readonly syncEl: HTMLElement;
+  private readonly alertClose: HTMLButtonElement;
+  private readonly backdrop: HTMLElement;
+  private sheetOpen = false;
+  private unread = 0;
+  private countedFresh = new Set<string>();
+  private book: DayBook | null = null;
+  private tradeForm: {
+    code: string;
+    side: 'long' | 'short';
+    action: 'open' | 'close';
+    editId?: string;
+    src: 'web' | 'bot';
+    key: string;
+  } | null = null;
   private readonly dialog: HTMLDialogElement;
   private readonly apiInput: HTMLInputElement;
   private readonly keyInput: HTMLInputElement;
@@ -195,6 +238,11 @@ export class View {
   ) {
     root.innerHTML = `
       <div class="app">
+        <button type="button" class="alert-bar" id="alert-bar" aria-expanded="false" aria-controls="alert-rail">
+          <span class="alert-bar-kicker">最新警示</span>
+          <span class="alert-bar-main" id="alert-bar-main">目前沒有警示</span>
+          <span class="unread" id="unread" hidden>0</span>
+        </button>
         <header class="topbar" id="topbar">
           <div class="brand">
             <span class="logo" aria-hidden="true"></span>
@@ -225,29 +273,31 @@ export class View {
           </div>
         </header>
         <div id="banners"></div>
-        <form class="watch" id="watch-form">
-          <label class="sr" for="code-input">股票代號</label>
-          <input id="code-input" name="code" type="text" inputmode="text" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="輸入代號，如 2330、6488、00878" />
-          <button type="submit" id="add-btn" class="primary">加入</button>
-        </form>
-        <p class="watch-msg" id="watch-msg" hidden></p>
         <section class="macro" id="macro" aria-label="大盤與外盤"></section>
-        <p class="empty cards-empty" id="cards-empty" hidden>觀察清單是空的。輸入代號後按加入。</p>
-        <section class="cards" id="cards" aria-label="個股"></section>
-        <section class="lower" id="lower">
-          <section class="panel" aria-label="未平倉">
-            <h2>未平倉</h2>
-            <div id="positions"></div>
-          </section>
-          <section class="panel" aria-label="警示">
-            <h2>警示</h2>
-            <div id="alerts" aria-live="polite"></div>
-          </section>
-          <section class="panel" aria-label="已平倉">
-            <h2>今日已平倉</h2>
-            <div id="trades"></div>
-          </section>
+        <section class="strip panel" id="pos-strip" aria-label="部位">
+          <h2>未平倉</h2>
+          <div id="positions"></div>
+          <h3 class="strip-sub">今日已平倉</h3>
+          <div id="trades"></div>
         </section>
+        <div class="main-col">
+          <form class="watch" id="watch-form">
+            <label class="sr" for="code-input">股票代號</label>
+            <input id="code-input" name="code" type="text" inputmode="text" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="輸入代號，如 2330、6488、00878" />
+            <button type="submit" id="add-btn" class="primary">加入</button>
+          </form>
+          <p class="sync" id="sync" hidden></p>
+          <p class="watch-msg" id="watch-msg" hidden></p>
+          <p class="empty cards-empty" id="cards-empty" hidden>觀察清單是空的。輸入代號後按加入。</p>
+          <section class="cards" id="cards" aria-label="個股"></section>
+        </div>
+        <aside class="alert-rail panel" id="alert-rail" aria-label="警示">
+          <div class="rail-head">
+            <h2>警示</h2>
+            <button type="button" id="alert-close" class="tool">關閉</button>
+          </div>
+          <div id="alerts" aria-live="polite"></div>
+        </aside>
         <footer class="foot">
           <p>僅供參考，非投資建議。</p>
           <p class="foot-sub">資料來自證交所公開報價與自建監控，可能延遲或中斷。本頁不下單。</p>
@@ -271,7 +321,8 @@ export class View {
           </div>
           <button type="button" id="close-settings" class="ghost full">關閉</button>
         </form>
-      </dialog>`;
+      </dialog>
+      <div class="backdrop" id="alert-backdrop" hidden></div>`;
 
     this.topbar = root.querySelector('#topbar')!;
     this.sessionEl = root.querySelector('#session')!;
@@ -288,10 +339,16 @@ export class View {
     this.banners = root.querySelector('#banners')!;
     this.macro = root.querySelector('#macro')!;
     this.cardGrid = root.querySelector('#cards')!;
-    this.lower = root.querySelector('#lower')!;
+    this.strip = root.querySelector('#pos-strip')!;
     this.positionHost = root.querySelector('#positions')!;
     this.alertHost = root.querySelector('#alerts')!;
     this.tradeHost = root.querySelector('#trades')!;
+    this.alertBar = root.querySelector('#alert-bar')!;
+    this.alertBarMain = root.querySelector('#alert-bar-main')!;
+    this.unreadEl = root.querySelector('#unread')!;
+    this.syncEl = root.querySelector('#sync')!;
+    this.alertClose = root.querySelector('#alert-close')!;
+    this.backdrop = root.querySelector('#alert-backdrop')!;
     this.dialog = root.querySelector('#settings')!;
     this.apiInput = root.querySelector('#api-input')!;
     this.keyInput = root.querySelector('#key-input')!;
@@ -330,6 +387,17 @@ export class View {
       event.preventDefault();
       this.handlers.onAdd(this.codeInput.value);
     });
+    this.alertBar.addEventListener('click', () => this.openSheet());
+    this.alertClose.addEventListener('click', () => this.closeSheet());
+    this.backdrop.addEventListener('click', () => this.closeSheet());
+    root.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && this.sheetOpen) this.closeSheet();
+    });
+  }
+
+  setSync(state: ViewState): void {
+    this.state = state;
+    this.paintSync(state);
   }
 
   clearCode(): void {
@@ -345,17 +413,27 @@ export class View {
 
   render(state: ViewState): void {
     this.state = state;
+    this.book = state.tradesLive ? deriveDay(state.trades) : null;
     this.renderClock(state);
     this.paintBanners(state);
     this.mockPill.hidden = !state.mock;
     this.paintWatch(state);
+    this.paintSync(state);
     this.paintMacro(state);
     this.paintCards(state);
-    this.lower.hidden = !state.showPrivate;
-    if (state.showPrivate) {
+    const showBook = state.showPrivate || state.tradesLive;
+    this.strip.hidden = !showBook;
+    if (showBook) {
       this.paintPositions(state);
-      this.paintAlerts(state);
       this.paintTrades(state);
+    }
+    if (state.showPrivate) this.paintAlerts(state);
+    else {
+      if (this.alertSig !== 'locked') {
+        this.alertSig = 'locked';
+        this.alertHost.replaceChildren(h('p', 'empty', '未提供檢視金鑰，沒有警示'));
+      }
+      this.paintAlertBar(state);
     }
     this.notifyBtn.setAttribute('aria-pressed', state.notifyOn ? 'true' : 'false');
     setText(this.notifyBtn, state.notifyOn ? '通知開' : '通知關');
@@ -419,6 +497,7 @@ export class View {
     if (state.statusError === 'auth') items.push({ tone: 'warn', text: '檢視金鑰不正確，部位與操作建議已隱藏。' });
     if (state.statusError === 'empty') items.push({ tone: 'info', text: '金鑰有效，但監控程式還沒寫入狀態。' });
     if (state.statusError === 'network') items.push({ tone: 'bad', text: '狀態暫時讀不到。' });
+    if (state.tradeError) items.push({ tone: 'bad', text: state.tradeError });
     this.banners.replaceChildren(
       ...items.map((item) => h('p', `banner ${item.tone}`, item.text)),
     );
@@ -460,6 +539,27 @@ export class View {
     }
   }
 
+  private paintSync(state: ViewState): void {
+    if (state.sync === 'off') {
+      this.syncEl.hidden = true;
+      return;
+    }
+    this.syncEl.hidden = false;
+    this.syncEl.dataset.state = state.sync;
+    const text = state.sync === 'ok' ? '已同步警示' : state.sync === 'error' ? '同步失敗' : '同步中';
+    setText(this.syncEl, text);
+  }
+
+  private shownStatus(state: ViewState): StatusPayload | null {
+    if (state.tradesLive) return overlayTradeStatus(state.showPrivate ? state.status : null, state.trades);
+    return state.showPrivate ? state.status : null;
+  }
+
+  private fallbackName(code?: string): string {
+    if (!code) return '';
+    return this.state.quotes.get(code)?.name || this.state.names[code] || this.state.status?.stocks?.[code]?.name || '';
+  }
+
   private paintCards(state: ViewState): void {
     const models = this.cardsOf(state);
     const ymd = taipeiYmd(new Date(state.now));
@@ -473,18 +573,26 @@ export class View {
     for (const model of models) {
       let refs = this.cards.get(model.code);
       if (!refs) {
-        refs = mountCard(model.code, this.handlers);
+        refs = mountCard(model.code, this.handlers, {
+          onOpen: (code, side, action) => this.openTrade(code, side, action),
+          onSubmit: (code, event) => this.submitTrade(event, code),
+          onCancel: () => {
+            this.tradeForm = null;
+            this.render(this.state);
+          },
+        });
         this.cards.set(model.code, refs);
       }
       this.cardGrid.append(refs.root);
-      paintCard(refs, model, state, ymd);
+      paintCard(refs, model, state, ymd, this.shownStatus(state));
+      this.paintTrade(refs, model, state);
     }
     this.cardsEmpty.hidden = models.length > 0;
   }
 
   private paintPositions(state: ViewState): void {
     const cards = this.cardsOf({ ...state, showPrivate: true });
-    const views = buildPositions(state.status, cards);
+    const views = buildPositions(this.shownStatus(state), cards);
     const keep = new Set(views.map((view) => view.id));
     for (const [id, refs] of this.positions) {
       if (keep.has(id)) continue;
@@ -512,7 +620,9 @@ export class View {
   }
 
   private paintAlerts(state: ViewState): void {
-    const alerts = sortAlerts(state.status?.alerts, taipeiYmd(new Date(state.now)));
+    const alerts = sortAlerts(state.showPrivate ? state.status?.alerts : undefined, taipeiYmd(new Date(state.now)));
+    this.noteFresh(state.freshAlertIds);
+    this.paintAlertBar(state, alerts);
     const sig = JSON.stringify(alerts);
     const fresh = new Set(state.freshAlertIds);
     if (sig !== this.alertSig) {
@@ -524,11 +634,18 @@ export class View {
       }
       for (const alert of alerts) {
         const id = alertId(alert);
-        const row = h('article', fresh.has(id) ? 'alert is-new' : 'alert');
+        const chip = alertChip(alert, this.fallbackName(alert.code));
+        const body = alertBody(alert.text, alert.code);
+        const row = h('button', fresh.has(id) ? 'alert is-new' : 'alert') as HTMLButtonElement;
+        row.type = 'button';
         const head = h('div', 'alert-head');
         head.append(h('time', '', alert.ts));
-        if (alert.code) head.append(h('span', 'chip', alert.code));
-        row.append(head, h('p', '', alert.text));
+        if (chip) head.append(h('span', 'chip', chip));
+        row.append(head, h('p', '', body));
+        if (alert.code) {
+          const code = alert.code;
+          row.addEventListener('click', () => this.focusCode(code));
+        }
         this.alertHost.append(row);
       }
       return;
@@ -536,17 +653,72 @@ export class View {
     if (!alerts.length) return;
     for (const alert of alerts) {
       if (!fresh.has(alertId(alert))) continue;
+      const body = alertBody(alert.text, alert.code);
       const nodes = this.alertHost.querySelectorAll('.alert');
       nodes.forEach((node) => {
         const time = node.querySelector('time')?.textContent;
         const text = node.querySelector('p')?.textContent;
-        if (time === alert.ts && text === alert.text) node.classList.add('is-new');
+        if (time === alert.ts && text === body) node.classList.add('is-new');
       });
     }
   }
 
+  private paintAlertBar(state: ViewState, alerts = sortAlerts(state.showPrivate ? state.status?.alerts : undefined, taipeiYmd(new Date(state.now)))): void {
+    const latest = alerts[0];
+    if (!latest) setText(this.alertBarMain, state.showPrivate ? '目前沒有警示' : '未提供金鑰，沒有警示');
+    else {
+      const chip = alertChip(latest, this.fallbackName(latest.code));
+      const body = alertBody(latest.text, latest.code);
+      setText(this.alertBarMain, `${chip} ${body}`.trim());
+      this.alertBar.title = `${latest.ts} ${chip} ${body}`.trim();
+    }
+    this.paintUnread();
+  }
+
+  private noteFresh(ids: string[]): void {
+    const mobile = window.matchMedia('(max-width: 1023px)').matches;
+    for (const id of ids) {
+      if (!id || this.countedFresh.has(id)) continue;
+      this.countedFresh.add(id);
+      if (mobile && !this.sheetOpen) this.unread += 1;
+    }
+  }
+
+  private paintUnread(): void {
+    this.unreadEl.hidden = this.unread <= 0;
+    setText(this.unreadEl, this.unread > 99 ? '99+' : String(this.unread));
+  }
+
+  private openSheet(): void {
+    this.sheetOpen = true;
+    this.unread = 0;
+    this.backdrop.hidden = false;
+    document.body.classList.add('sheet-open');
+    this.alertBar.setAttribute('aria-expanded', 'true');
+    this.paintUnread();
+  }
+
+  private closeSheet(): void {
+    if (!this.sheetOpen) return;
+    this.sheetOpen = false;
+    this.backdrop.hidden = true;
+    document.body.classList.remove('sheet-open');
+    this.alertBar.setAttribute('aria-expanded', 'false');
+  }
+
+  private focusCode(code: string): void {
+    const card = this.cards.get(code)?.root;
+    if (!card) return;
+    this.closeSheet();
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    card.classList.remove('is-focus');
+    void card.offsetWidth;
+    card.classList.add('is-focus');
+    window.setTimeout(() => card.classList.remove('is-focus'), 1800);
+  }
+
   private paintTrades(state: ViewState): void {
-    const summary = buildTrades(state.status?.closed_trades);
+    const summary = buildTrades(this.shownStatus(state)?.closed_trades);
     const sig = JSON.stringify(summary);
     if (sig === this.tradeSig) return;
     this.tradeSig = sig;
@@ -576,6 +748,211 @@ export class View {
       this.tradeHost.append(line);
     }
   }
+
+  private paintTrade(refs: CardRefs, card: CardModel, state: ViewState): void {
+    if (!state.showTrades) {
+      refs.trade.hidden = true;
+      return;
+    }
+    refs.trade.hidden = false;
+    const codeBook = this.book?.byCode.get(card.code) ?? null;
+    const sig = JSON.stringify({
+      live: state.tradesLive,
+      price: card.price,
+      pos: codeBook?.positions ?? null,
+      closed: codeBook?.closed ?? null,
+      fills: codeBook?.fills ?? null,
+      unmatched: codeBook?.unmatchedLots ?? 0,
+      status: state.tradesLive ? null : state.status?.positions?.filter((row) => row.code === card.code) ?? null,
+    });
+    if (sig !== refs.tradeSig) {
+      refs.tradeSig = sig;
+      paintTradeSummary(refs, card, state, codeBook, (id) => this.confirmDelete(id), (fill) => this.beginEdit(fill));
+    }
+    const form = this.tradeForm?.code === card.code ? this.tradeForm : null;
+    refs.tradeForm.hidden = !form;
+    refs.tradeActions.hidden = Boolean(form);
+    if (!form) {
+      refs.formKey = '';
+      return;
+    }
+    if (refs.formKey !== form.key) {
+      refs.formKey = form.key;
+      refs.tradeTitle.textContent = form.editId ? `修改${actionWord(form.side, form.action)}` : actionWord(form.side, form.action);
+      const editing = form.editId ? state.trades.find((row) => row.id === form.editId) : undefined;
+      refs.tradePrice.value = String(editing ? editing.price : card.price != null ? roundToTick(card.price) : '');
+      refs.tradePrice.step = String(tickSize(Number(refs.tradePrice.value) || card.price || 1));
+      refs.tradeTime.value = editing?.time || formatTaipeiClock(new Date(state.now));
+      refs.tradeLots.value = String(editing?.lots ?? 1);
+      refs.tradeMsg.hidden = true;
+      window.setTimeout(() => refs.tradePrice.focus(), 0);
+    }
+  }
+
+  private openTrade(code: string, side: 'long' | 'short', action: 'open' | 'close'): void {
+    this.tradeForm = { code, side, action, src: 'web', key: `${code}|${side}|${action}|${Date.now()}` };
+    this.render(this.state);
+  }
+
+  private beginEdit(fill: TradeFill): void {
+    this.tradeForm = {
+      code: fill.code,
+      side: fill.side,
+      action: fill.action,
+      editId: fill.id,
+      src: fill.src,
+      key: `edit|${fill.id}|${Date.now()}`,
+    };
+    this.render(this.state);
+  }
+
+  private confirmDelete(id: string): void {
+    const fill = this.state.trades.find((row) => row.id === id);
+    const label = fill ? `${fill.code} ${actionWord(fill.side, fill.action)} ${fill.price}` : '這筆成交';
+    if (!window.confirm(`確定刪除${label}？`)) return;
+    if (this.tradeForm?.editId === id) this.tradeForm = null;
+    this.handlers.onDeleteTrade(id);
+  }
+
+  private submitTrade(event: Event, code: string): void {
+    event.preventDefault();
+    const form = this.tradeForm;
+    const refs = this.cards.get(code);
+    if (!form || form.code !== code || !refs) return;
+    const typed = Number(refs.tradePrice.value);
+    const lots = Number(refs.tradeLots.value);
+    const checked = validateTradeInput({
+      code,
+      side: form.side,
+      action: form.action,
+      price: typed,
+      lots,
+      time: refs.tradeTime.value,
+    });
+    if (!checked.ok) {
+      showTradeMsg(refs, checked.message);
+      return;
+    }
+    if (checked.price !== typed) refs.tradePrice.value = String(checked.price);
+    if (checked.action === 'close') {
+      const cap = closableLots(this.state.trades, code, checked.side, form.editId);
+      if (checked.lots > cap) {
+        showTradeMsg(refs, '平倉張數超過未平倉');
+        return;
+      }
+    }
+    if (form.editId && !window.confirm('確定修改這筆成交？')) return;
+    const fill: TradeFill = {
+      id: form.editId || crypto.randomUUID(),
+      code,
+      side: checked.side,
+      action: checked.action,
+      price: checked.price,
+      lots: checked.lots,
+      time: checked.time,
+      src: form.src,
+    };
+    this.tradeForm = null;
+    this.handlers.onSaveTrade(fill);
+  }
+}
+
+function actionWord(side: 'long' | 'short', action: 'open' | 'close'): string {
+  if (action === 'open') return side === 'long' ? '買進' : '沖賣（先賣）';
+  return side === 'long' ? '賣出' : '回補';
+}
+
+function showTradeMsg(refs: CardRefs, text: string): void {
+  refs.tradeMsg.hidden = !text;
+  setText(refs.tradeMsg, text);
+}
+
+function paintTradeSummary(
+  refs: CardRefs,
+  card: CardModel,
+  state: ViewState,
+  codeBook: CodeBook | null,
+  onDelete: (id: string) => void,
+  onEdit: (fill: TradeFill) => void,
+): void {
+  const coverLong = refs.tradeActions.querySelector<HTMLButtonElement>('.trade-close-long');
+  const coverShort = refs.tradeActions.querySelector<HTMLButtonElement>('.trade-close-short');
+  const longLots = codeBook?.positions.find((row) => row.side === 'long')?.lots ?? 0;
+  const shortLots = codeBook?.positions.find((row) => row.side === 'short')?.lots ?? 0;
+  if (coverLong) coverLong.hidden = longLots <= 0;
+  if (coverShort) coverShort.hidden = shortLots <= 0;
+  const feeNote = refs.trade.querySelector<HTMLElement>('.fee-always');
+  if (feeNote) feeNote.hidden = !(codeBook?.positions.length || codeBook?.closed.length);
+
+  refs.tradePos.replaceChildren();
+  if (codeBook?.positions.length) {
+    for (const pos of codeBook.positions) {
+      const block = h('div', 'trade-open');
+      const head = h('p', 'trade-open-head', `${pos.side === 'short' ? '空單' : '多單'} · 進場 ${formatPrice(pos.entry)} × ${formatInt(pos.lots)} 張`);
+      block.append(head);
+      if (card.price == null) block.append(h('p', 'trade-pnl', '未實現 —'));
+      else {
+        const share = pos.side === 'short' ? pos.entry - card.price : card.price - pos.entry;
+        const line = h('p', 'trade-pnl');
+        const shareEl = h('b', '', `${formatSigned(share)}／股`);
+        const lotEl = h('b', '', `${formatSigned(share * 1000, 0)}／張`);
+        setDir(shareEl, dirOf(share));
+        setDir(lotEl, dirOf(share));
+        line.append('未實現 ', shareEl, ' · ', lotEl);
+        block.append(line);
+        if (pos.lots !== 1) {
+          const total = h('p', 'trade-pnl');
+          const all = h('b', '', formatSigned(share * pos.lots * 1000, 0));
+          setDir(all, dirOf(share));
+          total.append('部位 ', all);
+          block.append(total);
+        }
+      }
+      refs.tradePos.append(block);
+    }
+  } else if (!state.tradesLive && state.showPrivate) {
+    const fallback = state.status?.positions?.find((row) => row.code === card.code);
+    if (fallback) {
+      refs.tradePos.append(h('p', 'trade-fallback', `監控狀態：進場 ${formatPrice(fallback.entry)}`));
+    }
+  }
+
+  refs.tradeClosed.replaceChildren();
+  if (codeBook?.closed.length) {
+    for (const row of codeBook.closed) {
+      const line = h('p', 'trade-close');
+      const pnl = h('b', '', `${formatSigned(row.pnlShare)}／股 · ${formatSigned(row.pnlNT, 0)}`);
+      setDir(pnl, dirOf(row.pnlShare));
+      line.append(
+        `${row.time.slice(0, 5)} ${row.side === 'short' ? '空' : '多'} ${formatPrice(row.entry)} → ${formatPrice(row.exit)} × ${formatInt(row.lots)} 張 `,
+      );
+      line.append(pnl);
+      refs.tradeClosed.append(line);
+    }
+    const total = h('p', 'trade-realized');
+    const nt = h('b', '', formatSigned(codeBook.realizedNT, 0));
+    setDir(nt, dirOf(codeBook.realizedNT));
+    total.append('本日已實現 ', nt);
+    refs.tradeClosed.append(total);
+  }
+  if (codeBook && codeBook.unmatchedLots > 0) {
+    refs.tradeClosed.append(h('p', 'trade-warn', `有 ${formatInt(codeBook.unmatchedLots)} 張平倉沒有對應進場，未計入損益`));
+  }
+
+  refs.tradeFills.replaceChildren();
+  for (const fill of codeBook?.fills ?? []) {
+    const row = h('div', 'fill');
+    const src = fill.src === 'bot' ? ' · 監控' : '';
+    row.append(h('span', 'fill-text', `${fill.time} ${actionWord(fill.side, fill.action)} ${formatPrice(fill.price)} × ${formatInt(fill.lots)} 張${src}`));
+    const edit = h('button', 'mini', '修改') as HTMLButtonElement;
+    const del = h('button', 'mini mini-danger', '刪除') as HTMLButtonElement;
+    edit.type = 'button';
+    del.type = 'button';
+    edit.addEventListener('click', () => onEdit(fill));
+    del.addEventListener('click', () => onDelete(fill.id));
+    row.append(edit, del);
+    refs.tradeFills.append(row);
+  }
 }
 
 function titleFor(state: ViewState, session: SessionInfo): string {
@@ -594,7 +971,13 @@ function titleFor(state: ViewState, session: SessionInfo): string {
   return bits.length ? `${bits.join(' · ')} · 當沖` : '台股當沖監控';
 }
 
-function mountCard(code: string, handlers: ViewHandlers): CardRefs {
+interface TradeHooks {
+  onOpen: (code: string, side: 'long' | 'short', action: 'open' | 'close') => void;
+  onSubmit: (code: string, event: Event) => void;
+  onCancel: () => void;
+}
+
+function mountCard(code: string, handlers: ViewHandlers, tradeHooks: TradeHooks): CardRefs {
   const root = h('article', 'card');
   root.dataset.code = code;
   const head = h('header', 'card-head');
@@ -604,6 +987,8 @@ function mountCard(code: string, handlers: ViewHandlers): CardRefs {
   id.append(name, codeEl);
   const badge = h('span', 'badge');
   badge.hidden = true;
+  const alertPill = h('span', 'alert-pill');
+  alertPill.hidden = true;
   const tag = h('span', 'tag-ai', 'AI追蹤中');
   tag.hidden = true;
   const up = h('button', 'tool', '上') as HTMLButtonElement;
@@ -621,7 +1006,7 @@ function mountCard(code: string, handlers: ViewHandlers): CardRefs {
   const tools = h('div', 'card-tools');
   tools.append(up, down, remove);
   const actions = h('div', 'card-actions');
-  actions.append(tag, badge, tools);
+  actions.append(tag, alertPill, badge, tools);
   head.append(id, actions);
 
   const price = h('div', 'card-price', '—');
@@ -691,6 +1076,72 @@ function mountCard(code: string, handlers: ViewHandlers): CardRefs {
   advice.append(h('h3', '', '操作建議'), adviceText);
   advice.hidden = true;
 
+  const trade = h('section', 'trade-panel');
+  const tradePos = h('div', 'trade-pos');
+  const tradeClosed = h('div', 'trade-closed');
+  const tradeActions = h('div', 'trade-actions');
+  const buy = h('button', 'trade-btn', '買進') as HTMLButtonElement;
+  const sellShort = h('button', 'trade-btn', '沖賣（先賣）') as HTMLButtonElement;
+  const coverLong = h('button', 'trade-btn trade-close-long', '賣出') as HTMLButtonElement;
+  const coverShort = h('button', 'trade-btn trade-close-short', '回補') as HTMLButtonElement;
+  buy.type = 'button';
+  sellShort.type = 'button';
+  coverLong.type = 'button';
+  coverShort.type = 'button';
+  coverLong.hidden = true;
+  coverShort.hidden = true;
+  buy.addEventListener('click', () => tradeHooks.onOpen(code, 'long', 'open'));
+  sellShort.addEventListener('click', () => tradeHooks.onOpen(code, 'short', 'open'));
+  coverLong.addEventListener('click', () => tradeHooks.onOpen(code, 'long', 'close'));
+  coverShort.addEventListener('click', () => tradeHooks.onOpen(code, 'short', 'close'));
+  tradeActions.append(buy, sellShort, coverLong, coverShort);
+  const tradeForm = h('form', 'trade-form') as HTMLFormElement;
+  tradeForm.hidden = true;
+  const tradeTitle = h('p', 'trade-form-title', '買進');
+  const tradePrice = h('input') as HTMLInputElement;
+  const tradeTime = h('input') as HTMLInputElement;
+  const tradeLots = h('input') as HTMLInputElement;
+  tradePrice.type = 'number';
+  tradePrice.inputMode = 'decimal';
+  tradePrice.required = true;
+  tradePrice.step = '0.01';
+  tradePrice.min = '0';
+  tradeTime.type = 'text';
+  tradeTime.inputMode = 'numeric';
+  tradeTime.maxLength = 8;
+  tradeTime.required = true;
+  tradeTime.spellcheck = false;
+  tradeLots.type = 'number';
+  tradeLots.inputMode = 'numeric';
+  tradeLots.min = '1';
+  tradeLots.max = '99';
+  tradeLots.step = '1';
+  tradeLots.value = '1';
+  tradeLots.required = true;
+  const priceLabel = h('label', 'trade-field');
+  priceLabel.append(h('span', '', '價格'), tradePrice);
+  const timeLabel = h('label', 'trade-field');
+  timeLabel.append(h('span', '', '時間'), tradeTime);
+  const lotsLabel = h('label', 'trade-field');
+  lotsLabel.append(h('span', '', '張數'), tradeLots);
+  const fields = h('div', 'trade-fields');
+  fields.append(priceLabel, timeLabel, lotsLabel);
+  const fee = h('p', 'fee', '價格依升降單位取整。');
+  const formActions = h('div', 'trade-form-actions');
+  const saveBtn = h('button', 'primary', '確定') as HTMLButtonElement;
+  const cancelBtn = h('button', 'ghost', '取消') as HTMLButtonElement;
+  saveBtn.type = 'submit';
+  cancelBtn.type = 'button';
+  cancelBtn.addEventListener('click', () => tradeHooks.onCancel());
+  formActions.append(saveBtn, cancelBtn);
+  tradeForm.append(tradeTitle, fields, fee, formActions);
+  tradeForm.addEventListener('submit', (event) => tradeHooks.onSubmit(code, event));
+  const tradeMsg = h('p', 'trade-msg');
+  tradeMsg.hidden = true;
+  const tradeFills = h('div', 'trade-fills');
+  const feeNote = h('p', 'fee fee-always', '未扣手續費與交易稅');
+  trade.append(h('h3', '', '當沖紀錄'), tradePos, tradeClosed, feeNote, tradeActions, tradeForm, tradeMsg, tradeFills);
+  priceBlock.append(trade);
   root.append(head, top, stats, range, chartHost, legend, advice);
   const chart = new ChartPane(chartHost);
   return {
@@ -723,12 +1174,26 @@ function mountCard(code: string, handlers: ViewHandlers): CardRefs {
     advice,
     adviceText,
     tag,
+    alertPill,
     tools,
     up,
     down,
     remove,
     chart,
     lastPrice: null,
+    trade,
+    tradePos,
+    tradeClosed,
+    tradeActions,
+    tradeForm,
+    tradeTitle,
+    tradePrice,
+    tradeTime,
+    tradeLots,
+    tradeMsg,
+    tradeFills,
+    tradeSig: '',
+    formKey: '',
   };
 }
 
@@ -737,6 +1202,7 @@ function paintCard(
   card: CardModel,
   state: ViewState,
   ymd: { y: number; m: number; d: number },
+  bookStatus: StatusPayload | null,
 ): void {
   setText(refs.name, card.name);
   setText(refs.code, card.code);
@@ -745,6 +1211,17 @@ function paintCard(
   refs.tools.hidden = !card.inWatch;
   refs.up.disabled = !card.canUp;
   refs.down.disabled = !card.canDown;
+  const related = sortAlerts(
+    state.showPrivate ? state.status?.alerts?.filter((alert) => (alert.code || '').toUpperCase() === card.code) : undefined,
+    ymd,
+  );
+  refs.alertPill.hidden = related.length === 0;
+  if (related.length) {
+    const latest = related[0];
+    const count = related.length > 1 ? `${related.length} 則 · ` : '';
+    setText(refs.alertPill, `${count}${latest.ts}`);
+    refs.alertPill.title = alertBody(latest.text, latest.code);
+  }
   const action = actionOf(card);
   refs.badge.hidden = !action;
   if (action) {
@@ -772,7 +1249,8 @@ function paintCard(
   const ticks = state.showPrivate ? state.status?.ticks?.[card.code] : undefined;
   const series = buildSeries(ticks, state.trail.get(card.code) ?? [], live, ymd);
   refs.chartHost.classList.toggle('has-data', series.length > 0);
-  const lines = levelLines(card.vwap, state.showPrivate ? positionFor(state.status, card.code) : undefined, state.showPrivate);
+  const showLevels = state.showPrivate || state.tradesLive;
+  const lines = levelLines(card.vwap, showLevels ? positionFor(bookStatus, card.code) : undefined, showLevels);
   refs.chart.update(series, lines, card.dir);
   refs.legend.replaceChildren(
     ...lines.map((line) => {
